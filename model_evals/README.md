@@ -21,12 +21,12 @@
   `repos/videosaur`, and download `videosaur-movi-c.ckpt` from the Hugging Face repo
   `andriizadaianchuk/videosaur-movi-c` to `checkpoints/`.
 
-**Two Python environments** (the versions the experiments used):
+**Python environments**:
 
-- Probes, masks, surprise: Python 3.10, `torch==2.3.1 transformers==4.54.1 numpy==2.2.6
+- WM Evals: Python 3.10, `torch==2.3.1 transformers==4.54.1 numpy==2.2.6
   scipy==1.15.3 pillow==12.2.0 pyyaml==6.0.3 timm==0.9.16 einops==0.8.2 safetensors==0.8.0
   accelerate==1.13.0`, plus VideoSAUR's own dependencies.
-- MLLM prompting: Python 3.11, `vllm==0.11.0 pyyaml scipy pillow`
+- MLLM Evals: Python 3.11, `vllm==0.11.0 pyyaml scipy pillow`
 
 **Hardware**: the GPU steps ran on one H200 each. The mask and patch-map steps are CPU only.
 
@@ -71,37 +71,22 @@ python probes.py patch-maps --config configs/cloth_twist_v2.yaml --stage score -
 predictions. Results are in `outputs/cloth_twist_v2/patch_maps/spatial_summary.json`.
 `--overlays 3` also writes MLP-head probe maps for three violating frames per encoder.
 
-## 5. Zero-shot evaluation
+## Zero-shot evaluation
 
-The cloth subset is 4 scenes × 3 simulators (`configs/cloth_twist_v2_subset.yaml`). Both
-zero-shot readouts are merged into a probe run's predictions, so that run comes first.
-
-**Cloth: probe run on the subset, then surprise.**
+**Cloth:**
 
 ```bash
-C=configs/cloth_twist_v2_subset.yaml
+C=configs/cloth_twist_v2.yaml
 python probes.py ladder --config $C --stage rows
 for e in vjepa2 dinov2 random_vit videosaur dinov2_hires; do python probes.py ladder --config $C --stage extract --encoder $e; done
 python probes.py ladder --config $C --stage fit
 python zero_shot.py surprise --config $C --stage score
 python zero_shot.py surprise --config $C --stage merge
 python probes.py ladder --config $C --stage evaluate \
-    --predictions outputs/cloth_twist_v2_subset/predictions_zeroshot.json \
+    --predictions outputs/cloth_twist_v2/predictions_zeroshot.json \
     --summary-name summary_zeroshot.json --require-column p_zeroshot_vjepa2_c8s2_surprise_mean
 ```
 
-**Cubes: the cubes probe run first (`configs/full.yaml`: rows, extract the same five
-encoders, fit, as above), then:**
-
-```bash
-C=configs/cubes_surprise_subset.yaml
-python zero_shot.py subset-predictions --config $C
-python zero_shot.py surprise --config $C --stage score
-python zero_shot.py surprise --config $C --stage merge
-python probes.py ladder --config $C --stage evaluate \
-    --predictions outputs/cubes_surprise_subset/predictions_zeroshot.json \
-    --summary-name summary_zeroshot.json --require-column p_zeroshot_vjepa2_c8s2_surprise_mean
-```
 
 **MLLM prompting** (vLLM environment; after the two probe runs above):
 
@@ -117,7 +102,4 @@ for m in qwen7b qwen72b; do for r in subset_cloth subset_cubes; do
 done; done
 ```
 
-The prompts are in `configs/mllm.yaml`. Detection accuracy is under `tasks_honest` in each
-`summary_zeroshot.json` and `summary_mllm.json`. `--stage compare` (surprise and mllm) writes the
-comparison against the probes.
 
