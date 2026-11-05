@@ -1,8 +1,5 @@
 # Benchmarking Model Performance on IPEval
 
-Everything runs from this folder (`cd model_evals`). Every path in `configs/` is relative to it:
-you create `data/`, `checkpoints/` and `repos/` (below), and the runs write to `outputs/`.
-
 | File | Contents |
 |---|---|
 | `metrics.py` | metrics, mesh self-intersection, camera, ground-truth masks |
@@ -12,12 +9,6 @@ you create `data/`, `checkpoints/` and `repos/` (below), and the runs write to `
 | `configs/` | the settings for every experiment |
 
 ## Setup
-
-**Data**, not included here:
-
-- `data/cloth_twist_v2/`: 102 folders, one per simulation, each with `render_config.json`,
-  `render_config/frames/frame_<n>_<label>.png`, `render_config/labels.csv` and `sim/sim.json`.
-- `data/dataset_results_new1111/`: the cubes dataset. Needed for the cubes experiments only.
 
 **Weights**:
 
