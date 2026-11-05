@@ -1,0 +1,205 @@
+# Full ladder on cloth_twist_v2, the hard setting: 34 scenes, each simulated with IPC
+# (never intersects), Chaos with collisions on, and Chaos with collisions off. Folds are
+# by scene, so the three simulators of a scene always share one. 34 groups is small: read every
+# number with its scene-level bootstrap CI.
+
+dataset:
+  kind: cloth_twist
+  root: data/cloth_twist_v2
+  frames_per_video: 126
+  # Renderer background, measured: every corner and border pixel is 255.
+  background_grey: 255
+  # Per-frame intersecting surface faces, recomputed from sim.json by
+  # metrics.py check-labels and gated against labels.csv.
+  intersections_dir: outputs/cloth_twist_v2/intersections
+  # The seven frames (of 12,852) where recomputed surface self-intersection and labels.csv
+  # differ. labels.csv remains the label. Four are the first frame of
+  # a burst in collisions off (labelled positive, no surface triangles cross yet, hundreds
+  # cross one frame later). Three are isolated frames of one IPC video where two triangle
+  # pairs cross while the label says clean. Spatial masks are not defined on these frames.
+  label_gate_exceptions:
+    - [large_one_side_fast_chaos_collisions_off, 32]
+    - [large_one_side_fast_chaos_collisions_off, 97]
+    - [medium_asym_fast_vs_slow_chaos_collisions_off, 77]
+    - [medium_one_side_fast_chaos_collisions_off, 26]
+    - [small_both_opposite_fast_ipc, 107]
+    - [small_both_opposite_fast_ipc, 112]
+    - [small_both_opposite_fast_ipc, 114]
+
+splits:
+  n_folds: 5
+  unit: seed
+  shuffle_seed: 0
+
+extraction:
+  batch_size: 8
+  batch_size_image_encoder: 16
+  dtype: bfloat16
+  # Patch tokens are projected, not stored: keeping them would be 66GB for
+  # DINOv2 and about 1.7TB for V-JEPA 2. The projection is seeded so every
+  # shard, and every resumed job, uses the same one.
+  token_projection_dim: 64
+  foreground_size: 128
+
+# image_size sets resize and crop to the same size, so a square frame is never
+# centre-cropped. The default processors resize then crop about 12% off each edge,
+# and with the camera zoomed out to 0.70 the cloth can sit near the edge. Unlike v1,
+# every cloth encoder sees the whole frame, so the 224 and 448 rows differ in
+# resolution only.
+encoders:
+  vjepa2:
+    model_id: facebook/vjepa2-vitl-fpc64-256
+    frames_per_clip: 64
+    resolution: 256
+    image_size: 256
+  dinov2:
+    model_id: facebook/dinov2-large
+    resolution: 224
+    image_size: 224
+  random_vit:
+    # DINOv2's architecture with untrained weights. Separates what the
+    # pretraining encodes from what any nonlinear feature map encodes.
+    model_id: facebook/dinov2-large
+    pretrained: false
+    resolution: 224
+    image_size: 224
+  videosaur:
+    # Object-centric: the frame becomes 11 slots, each meant to bind to one
+    # object, rather than a patch grid. The closest thing available to a
+    # representation where "are these two objects overlapping" is a question
+    # about named things. MOVi-C pin, trained on synthetic objects under a
+    # static camera, which is close to this dataset's setup.
+    kind: slots
+    pin: videosaur
+    model_id: videosaur-movi-c
+    repo_root: repos/videosaur
+    checkpoint_path: checkpoints/videosaur-movi-c.ckpt
+    clip_frames: 8
+  dinov2_hires:
+    # Four times the pixels per patch. The grid is pooled back to 16 x 16 so
+    # storage and head capacity match the other encoders exactly.
+    model_id: facebook/dinov2-large
+    resolution: 448
+    image_size: 448
+    spatial_pool: 2
+  # Every spec below names its `kind`
+  # explicitly; the name-based guess in models.py would call VideoMAE V2 an
+  # image model. All are resized straight to image_size (no centre crop) and
+  # ImageNet-normalised by models.preprocess_probe_frames.
+  videomae_v2:
+    # Masked video reconstruction. Self-supervised only (UnlabeledHybrid-1M, 800 ep),
+    # no fine-tuning. Static 16-frame clip: its sinusoidal position table is fixed at
+    # 16 frames x 224 px, so neither can change; 8 temporal x 14 x 14 tokens, the 8
+    # identical temporal copies averaged to 196 spatial tokens. cc-by-nc-4.0.
+    kind: videomae_v2
+    model_id: OpenGVLab/VideoMAEv2-Large
+    revision: 9981a9c8f77118c421e5228e1b219468a4b0238d
+    frames_per_clip: 16
+    resolution: 224
+    image_size: 224
+    resample: bilinear
+    batch_size: 8
+  resnet18:
+    # Convolutional, supervised ImageNet-1k. Tokens are the last conv stage's 7 x 7
+    # map at its native 224 input (49 tokens of 512-d); pooled is their mean, which
+    # is the network's own global average pool.
+    kind: cnn
+    model_id: microsoft/resnet-18
+    revision: 65a5785d9156231087c481e0c7dd33a5ff6f7e3e
+    resolution: 224
+    image_size: 224
+    resample: bicubic
+  resnet18_512:
+    # Same network at 512 px (the cloth frame's own size), so its map is 16 x 16, the
+    # token grid of the ViT rows. Differs from resnet18 in input resolution only, as
+    # dinov2_hires does from dinov2.
+    kind: cnn
+    model_id: microsoft/resnet-18
+    revision: 65a5785d9156231087c481e0c7dd33a5ff6f7e3e
+    resolution: 512
+    image_size: 512
+    resample: bicubic
+  vjepa2_1:
+    # Latent video prediction, V-JEPA 2.1 ViT-L (distilled from the 2B ViT-G),
+    # official Meta weights (dl.fbaipublicfiles.com, key ema_encoder) through the
+    # vendored encoder code in third_party/vjepa2_1. Same resolution, normalisation and
+    # clip length as the vjepa2 row (PIL bilinear resize vs its HF processor): 64-frame static clip at 256 px, 16 x 16 tokens, so the two rows differ in
+    # training recipe, not protocol. 2.1's RoPE is anchored to a 16 x 16 grid.
+    kind: vjepa2_1
+    model_id: vjepa2_1_vitl_dist_vitG_384  # a label, not an HF id; weights are checkpoint_path
+    checkpoint_name: vjepa2_1_vit_large_384
+    checkpoint_path: checkpoints/vjepa2_1_vitl_dist_vitG_384.pt
+    input_mode: static_clip
+    frames_per_clip: 64
+    resolution: 256
+    image_size: 256
+    resample: bilinear
+    batch_size: 8
+  vjepa2_1_image:
+    # The same weights on a single frame as a T = 1 input, which 2.1 routes through its
+    # own image patch embedding and image modality embedding (it was trained jointly
+    # on images this way). Its native single-frame path, with no repeated frames.
+    kind: vjepa2_1
+    model_id: vjepa2_1_vitl_dist_vitG_384  # a label, not an HF id; weights are checkpoint_path
+    checkpoint_name: vjepa2_1_vit_large_384
+    checkpoint_path: checkpoints/vjepa2_1_vitl_dist_vitG_384.pt
+    input_mode: image
+    resolution: 256
+    image_size: 256
+    resample: bilinear
+    batch_size: 16
+
+heads:
+  max_iter: 300
+  learning_rate: 0.5
+  # Chosen per fold on an inner split of the training scenes.
+  l2_grid: [0.0001, 0.001, 0.01, 0.1, 1.0]
+  # Selection only needs the right order of magnitude, and at full size it cost
+  # about 41 minutes per fold, which is seven hours across encoders and folds.
+  l2_selection_rows: 20000
+  l2_selection_iters: 100
+
+mlp:
+  # Narrow on purpose: a probe asks what the frozen features already separate,
+  # not how much a head can learn by itself.
+  hidden: 128
+  max_iter: 40
+  learning_rate: 0.05
+  l2: 0.0001
+  batch_size: 4096
+  token:
+    # 256 tokens per sample makes this head 256 times the work of the pooled
+    # one, so it gets its own width, epochs and batch size.
+    hidden: 64
+    max_iter: 15
+    batch_size: 2048
+
+evaluation:
+  # A video with one or two interior negatives has a quantised per-video AUROC,
+  # and labels disagree with the geometry on about 0.5% of frames, so a single
+  # frame would decide it.
+  min_interior_negatives: 3
+  bootstrap_resamples: 2000
+  bootstrap_seed: 0
+
+# Zero-shot readout (zero_shot.py surprise), no labels used. V-JEPA 2's own predictor predicts
+# the next tubelet from the past only; surprise = L1 to the real next tubelet's features.
+# Fixed grid, every cell scored and reported, one primary:
+#   c8s2   primary: 8 sampled frames at every 2nd frame, 16 raw frames of context
+#          (0.64 s on the 25 fps cloth), first scored frame 17
+#   c16s2  longer context, first scored frame 33
+#   c4s6   every 6th frame, about 4 fps on cloth, first scored frame 25
+# Each cell is compared on its own scored frames (probes.py ladder --require-column).
+zero_shot:
+  surprise:
+    encoder: vjepa2
+    tubelet_size: 2
+    batch_size: 8
+    primary: c8s2
+    grid:
+      - {context_frames: 8, frame_step: 2}
+      - {context_frames: 16, frame_step: 2}
+      - {context_frames: 4, frame_step: 6}
+
+output:
+  dir: outputs/cloth_twist_v2

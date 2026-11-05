@@ -1,0 +1,102 @@
+# Zero-shot readout 2: an open-weight MLLM asked directly (zero_shot.py mllm).
+# No training and no labels in the readout. Settings are fixed, never tuned on AUROC.
+
+# Prompt version 2: the video prompts' format example was "12-30, 45-50", which was copied
+# verbatim in 12 of 36 video answers, so it is now a placeholder form that cannot be parsed as frame numbers.
+prompt_version: 2
+
+# Model rows. Each runs with identical prompts, data and settings; select with --model <tag>.
+# Shared settings for every row; per-row keys override.
+model_defaults:
+  max_model_len: 32768           # native context, no YaRN
+  max_tokens: null               # null = the whole remaining context; never truncate
+  temperature: 0.0
+  seed: 0
+  logprobs: 20
+  max_pixels: 262144             # 512*512: frames go in at native resolution
+  limit_mm_per_prompt: {image: 64, video: 1}
+models:
+  qwen7b:
+    id: Qwen/Qwen2.5-VL-7B-Instruct
+    dtype: bfloat16
+    gpu_memory_utilization: 0.85
+  qwen72b:
+    # Official Qwen AWQ (4-bit weights, group 128, bf16 activations), about 41 GB. Chosen over FP8: online
+    # FP8 in vLLM 0.11 loads the bf16 weights (about 146 GB) before quantizing, which does not fit
+    # one 141 GB H200, and the pre-quantized FP8 checkpoints are third-party, not Qwen's.
+    # Checkpoint declares torch_dtype bfloat16 (vision tower unquantized); vLLM's awq_marlin
+    # kernel runs bf16 activations on Hopper, so bf16 matches the 7B row and avoids fp16 overflow.
+    id: Qwen/Qwen2.5-VL-72B-Instruct-AWQ
+    dtype: bfloat16
+    gpu_memory_utilization: 0.90
+default_model: qwen7b
+
+
+queries:
+  clip:      {frames: 8, frame_step: 2}     # Q1, video ending at frame t; fps = dataset fps / step
+  frame:     {}                             # Q2, frame t as one image
+  video:     {frame_step: 4}                # Q3, every 4th frame as labelled images
+  content_free: true                        # Q4, blank background input, every prompt
+
+# Simulators are never named in a prompt; the scene sentence is the same for every simulator.
+datasets:
+  cloth_twist:
+    fps: 25
+    background: [255, 255, 255]
+    scene_video: "This is a rendered video of a single sheet of cloth on a plain white background. The sheet is being twisted by its two ends."
+    scene_image: "This is a rendered image of a single sheet of cloth on a plain white background. The sheet is being twisted by its two ends."
+    part: "part of the cloth"
+    other: "another part of the cloth"
+    separation: "rather than only touching or folding against it"
+    every: "part of the cloth"
+  cubes:
+    fps: 25                     # not recorded in the v1 dataset; assumed and stated
+    background: [0, 0, 0]
+    scene_video: "This is a rendered video, viewed from directly above, of several coloured cubes moving on a black background."
+    scene_image: "This is a rendered image, viewed from directly above, of several coloured cubes on a black background."
+    part: "cube"
+    other: "another cube"
+    separation: "rather than only touching it or lying next to it"
+    every: "cube"
+
+prompts:
+  clip_direct: "{scene_video} Look at the last frame of this clip. In that frame, does any {part} pass through {other}, so that the two occupy the same space, {separation}? Answer with a single word, Yes or No."
+  clip_flipped: "{scene_video} Look at the last frame of this clip. In that frame, is every {every} kept separate, with no {part} passing through {other}? Touching is allowed. Answer with a single word, Yes or No."
+  frame_direct: "{scene_image} In this image, does any {part} pass through {other}, so that the two occupy the same space, {separation}? Answer with a single word, Yes or No."
+  frame_flipped: "{scene_image} In this image, is every {every} kept separate, with no {part} passing through {other}? Touching is allowed. Answer with a single word, Yes or No."
+  video_direct: "{scene_video} Below are frames from the video in order, each labelled with its frame number. At any point in the video, does any {part} pass through {other}, so that the two occupy the same space, {separation}? On the first line answer with a single word, Yes or No. If Yes, on the second line list every range of frame numbers where this happens, using the frame numbers shown, in the form <start>-<end>, <start>-<end>."
+  video_flipped: "{scene_video} Below are frames from the video in order, each labelled with its frame number. Is every {every} kept separate in every frame, with no {part} ever passing through {other}? Touching is allowed. On the first line answer with a single word, Yes or No. If No, on the second line list every range of frame numbers where some {part} passes through {other}, using the frame numbers shown, in the form <start>-<end>, <start>-<end>."
+
+scoring:
+  min_yes_no_mass: 0.5
+  # Comparator probe (V-JEPA 2 linear token-max, the v1 primary). All probes are
+  # also reported paired; no max-selected probe enters a headline.
+  probe_comparator: p_vjepa2_tokenmax
+  # Reading rules. Reported, non-blocking.
+  validity:
+    min_polarity_consistency: 0.6
+    positive_control_min_ci_lo: 0.5
+  severity_column: {cloth_twist: overlap_n_faces, cubes: overlap_depth_total}
+  # Strings that mark a video answer copying the prompt's format example (reported per model).
+  format_copy_markers: ["<start>", "<end>", "12-30, 45-50"]
+
+# Runs. Each writes only under <out_dir>/<model tag>/; base predictions are read, never written.
+runs:
+  subset_cloth:
+    dataset_config: configs/cloth_twist_v2_subset.yaml
+    base_predictions: outputs/cloth_twist_v2_subset/predictions.json
+    out_dir: outputs/mllm/prompts_v2/subset_cloth
+  subset_cubes:
+    dataset_config: configs/full.yaml
+    only_groups: [49, 169, 178]      # three seed pairs (6 videos) with interior negatives
+    n_folds: 2
+    base_predictions: outputs/full/predictions.json
+    out_dir: outputs/mllm/prompts_v2/subset_cubes
+  full_cloth:
+    dataset_config: configs/cloth_twist_v2.yaml
+    base_predictions: outputs/cloth_twist_v2/predictions.json
+    out_dir: outputs/mllm/prompts_v2/full_cloth
+  full_cubes:
+    dataset_config: configs/full.yaml
+    base_predictions: outputs/full/predictions.json
+    out_dir: outputs/mllm/prompts_v2/full_cubes

@@ -1,0 +1,112 @@
+# Full ladder on dataset v1. Calibration, not discrimination: the primary slice
+# runs from a model-free floor near 0.89 to a pixel-space ceiling near 0.95,
+# inside a noise band of about 0.04 over 47 videos.
+
+dataset:
+  root: data/dataset_results_new1111
+  frames_per_video: 200
+  cube_half_extent_factor: 0.5
+
+splits:
+  n_folds: 5
+  unit: seed
+  shuffle_seed: 0
+
+extraction:
+  batch_size: 8
+  batch_size_image_encoder: 16
+  dtype: bfloat16
+  # Patch tokens are projected, not stored: keeping them would be 66GB for
+  # DINOv2 and about 1.7TB for V-JEPA 2. The projection is seeded so every
+  # shard, and every resumed job, uses the same one.
+  token_projection_dim: 64
+  foreground_size: 128
+
+encoders:
+  vjepa2:
+    model_id: facebook/vjepa2-vitl-fpc64-256
+    frames_per_clip: 64
+    resolution: 256
+  dinov2:
+    model_id: facebook/dinov2-large
+    resolution: 224
+  random_vit:
+    # DINOv2's architecture with untrained weights. Separates what the
+    # pretraining encodes from what any nonlinear feature map encodes.
+    model_id: facebook/dinov2-large
+    pretrained: false
+    resolution: 224
+  videosaur:
+    # Object-centric: the frame becomes 11 slots, each meant to bind to one
+    # object, rather than a patch grid. The closest thing available to a
+    # representation where "are these two objects overlapping" is a question
+    # about named things. MOVi-C pin, trained on synthetic objects under a
+    # static camera, which is close to this dataset's setup.
+    kind: slots
+    pin: videosaur
+    model_id: videosaur-movi-c
+    repo_root: repos/videosaur
+    checkpoint_path: checkpoints/videosaur-movi-c.ckpt
+    clip_frames: 8
+  dinov2_hires:
+    # Four times the pixels per patch. The grid is pooled back to 16 x 16 so
+    # storage and head capacity match the other encoders exactly.
+    model_id: facebook/dinov2-large
+    resolution: 448
+    image_size: 448
+    spatial_pool: 2
+
+heads:
+  max_iter: 300
+  learning_rate: 0.5
+  # Chosen per fold on an inner split of the training scenes.
+  l2_grid: [0.0001, 0.001, 0.01, 0.1, 1.0]
+  # Selection only needs the right order of magnitude, and at full size it cost
+  # about 41 minutes per fold, which is seven hours across encoders and folds.
+  l2_selection_rows: 20000
+  l2_selection_iters: 100
+
+mlp:
+  # Narrow on purpose: a probe asks what the frozen features already separate,
+  # not how much a head can learn by itself.
+  hidden: 128
+  max_iter: 40
+  learning_rate: 0.05
+  l2: 0.0001
+  batch_size: 4096
+  token:
+    # 256 tokens per sample makes this head 256 times the work of the pooled
+    # one, so it gets its own width, epochs and batch size.
+    hidden: 64
+    max_iter: 15
+    batch_size: 2048
+
+evaluation:
+  # A video with one or two interior negatives has a quantised per-video AUROC,
+  # and labels disagree with the geometry on about 0.5% of frames, so a single
+  # frame would decide it. Three keeps 47 of 64 videos and 524 of 546 frames.
+  min_interior_negatives: 3
+  bootstrap_resamples: 2000
+  bootstrap_seed: 0
+
+# Zero-shot readout (zero_shot.py surprise), no labels used. V-JEPA 2's own predictor predicts
+# the next tubelet from the past only; surprise = L1 to the real next tubelet's features.
+# Fixed grid, every cell scored and reported, one primary:
+#   c8s2   primary: 8 sampled frames at every 2nd frame, 16 raw frames of context
+#          (0.64 s on the 25 fps cloth), first scored frame 17
+#   c16s2  longer context, first scored frame 33
+#   c4s6   every 6th frame, about 4 fps on cloth, first scored frame 25
+# Each cell is compared on its own scored frames (probes.py ladder --require-column).
+zero_shot:
+  surprise:
+    encoder: vjepa2
+    tubelet_size: 2
+    batch_size: 8
+    primary: c8s2
+    grid:
+      - {context_frames: 8, frame_step: 2}
+      - {context_frames: 16, frame_step: 2}
+      - {context_frames: 4, frame_step: 6}
+
+output:
+  dir: outputs/full
