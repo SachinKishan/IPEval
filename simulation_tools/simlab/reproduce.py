@@ -62,8 +62,9 @@ def build_mesh(scene: dict, d: Path) -> TetMesh:
 
 
 def polyfem_config(scene: dict) -> dict:
-    """PolyFEM input built from the JSON's top-level fields, so editing cloth, material, twist, gravity or timing changes
-    IPC the same way it changes Unreal. Contact, solver and output options come from solver_settings."""
+    """PolyFEM input built from the JSON's top-level fields, so editing cloth, material, twist or timing changes IPC the
+    same way it changes Unreal. Contact, solver and output options come from solver_settings. No gravity: the cloth
+    scenes don't use it, and the Unreal commandlet has none."""
     lx = scene["cloth"]["size_m"][0]
     omega, material = scene["twist"]["omega_rad_s"], scene["material"]
 
@@ -78,7 +79,7 @@ def polyfem_config(scene: dict) -> dict:
                            "surface_selection": [{"id": 1, "axis": 1, "position": lx / 2 - 1e-6},
                                                  {"id": 3, "axis": -1, "position": -lx / 2 + 1e-6}]}]
     config["time"] = {"tend": scene["max_time"], "dt": scene["timestep"]}
-    config["boundary_conditions"] = {"rhs": [-g if g else 0 for g in scene["gravity"]],
+    config["boundary_conditions"] = {"rhs": [0, 0, 0],
                                      "dirichlet_boundary": [{"id": 1, "value": rotation(omega["x_max"])},
                                                             {"id": 3, "value": rotation(omega["x_min"])}]}
     config["materials"] = [{"id": 1, "type": material["model"], "E": material["E"], "nu": material["nu"], "rho": material["rho"]}]
