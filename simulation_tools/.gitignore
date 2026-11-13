@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+runs/
+# Unreal build output
+unreal/TestCV/Binaries/
+unreal/TestCV/Intermediate/
+unreal/TestCV/Saved/
+unreal/TestCV/DerivedDataCache/
+unreal/TestCV/Plugins/TetSimLab/Binaries/
+unreal/TestCV/Plugins/TetSimLab/Intermediate/
