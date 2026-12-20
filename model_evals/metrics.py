@@ -5,11 +5,13 @@
   Ground truth: recomputed intersections vs labels.csv
   Ground truth: spatial violation masks
   Ground truth: mask preview figures
+  Paired scoring: each violating clip against its plausible twin
 
 Commands:
   python metrics.py check-labels ...
   python metrics.py build-masks ...
   python metrics.py preview-masks ...
+  python metrics.py paired ...
 """
 
 from __future__ import annotations
@@ -978,7 +980,210 @@ def preview_main():
         print(dest, flush=True)
 
 
-COMMANDS = {"check-labels": labels_main, "build-masks": masks_main, "preview-masks": preview_main}
+####################################################################################################
+# Paired scoring: each violating clip against its plausible twin
+####################################################################################################
+# Paired evaluation on cloth_triplets: each violating clip against its own plausible twin.
+#
+# A triplet is one scene (same cloth, twist and camera path) simulated three ways. The IPC
+# member never intersects; each Chaos member that does is scored against it. Frame t is
+# the same moment in all three, so frames pair as well as videos. This is the IntPhys
+# relative protocol (a matched possible and impossible clip, a correct call when the
+# impossible one scores higher) applied to every score column at once: probe columns
+# (out of fold), V-JEPA 2 surprise cells and MLLM queries. No threshold is chosen, so
+# nothing is fitted on the scored data.
+#
+# Per score column and per Chaos member (and both pooled):
+#
+#   video_max       triplet correct if max_t s(chaos) > max_t s(ipc), ties count 1/2
+#   video_mean      the same with the mean over frames
+#   matched_frames  over frames where the Chaos member is INTERSECT, the share with
+#                   s(chaos, t) > s(ipc, t); averaged within a triplet, then across
+#   clean_matched   the same over frames after the Chaos member's onset where it is clean
+#                   (OK), so the cloth is as deformed as on the violating frames. A score
+#                   that reads violations sits at 0.5 here; one that reads the solver (IPC,
+#                   Gauss-Seidel and XPBD cloth look different, and more so as the twist
+#                   grows) sits near 1. Frames before onset are not a control: they are the
+#                   early, less deformed frames, where the solvers look most alike.
+#   matched_minus_clean   the headline: the paired difference, per triplet, on triplets
+#                   where both are defined
+#   no_violation    on triplets whose Chaos member never violates (same_dir_same_speed),
+#                   the share of frames with s(chaos, t) > s(ipc, t): a pure solver control
+#
+# A column whose scored values are constant inside every video is taken to be a whole-video
+# readout, even if it was meant per frame (an exact 0/1 oracle is read that way).
+# Only frames the column scored (non-null, finite) count, the same frames in both clips. Columns
+# that are constant within every video (the MLLM whole-video query) get the video measures
+# only. Each measure reports its own n_triplets; compare measures on matched n. Intervals
+# are percentile bootstraps over triplets. Probe columns are fitted with IPC frames as
+# negatives, so they are trained to separate solvers: report them, but the paired headline
+# is the zero-shot columns. png_bytes (compressed frame size, no violation information) is
+# scored as a positive control for the solver cue.
+#
+# cloth_drape (paired release): the same measures with the pass-through video as the only member and
+# its all-collide twin in place of IPC. Both come from one simulator, so there is no solver cue and
+# matched_frames against 0.5 is the headline. Its violations run from onset to the last frame, so
+# clean_matched is defined in almost no pair. Extra measures, each against the twin at the same frame:
+#
+#   matched_visible / matched_hidden   violating frames where the violation can / cannot be seen
+#                   (labels.csv violation_visible). The cloth has fallen through either way, so a
+#                   score that reads the cloth's shape rather than the crossing wins on both.
+#   matched_early / matched_late       violating frames in the first ONSET_WINDOW frames from onset
+#                   (the cloth is passing through; a 16-frame clip ending there contains the onset)
+#                   / after them (the settled end state). The window is the video encoders' clip
+#                   length, fixed by the protocol, not chosen from the scores.
+#   pre_onset       frames before the violation starts, where the two videos are (near) identical:
+#                   0.5 by construction, a check on the pairing, not a control
+#
+# Usage:
+#     python src/paired_eval.py --predictions <out>/predictions_zeroshot.json --out <out>/paired_summary.json
+
+import argparse
+import json
+import os
+from collections import defaultdict
+
+import math
+
+import numpy as np
+
+
+def scored(row, column):
+    """A frame counts only if the column gave it a finite score (unscored frames are None or NaN)."""
+    x = row.get(column)
+    return x is not None and not (isinstance(x, float) and not math.isfinite(x))
+
+
+MEMBERS = ("chaos_collisions_on", "chaos_collisions_off")
+# Per dataset: (violating members, the member that never violates).
+DESIGNS = {"cloth_twist": (MEMBERS, "ipc"), "cloth_drape": (("pass_through",), "all_collide")}
+# cloth_drape: frames onset .. onset + ONSET_WINDOW - 1 are "early". 16 = the video rows' clip length.
+ONSET_WINDOW = 16
+
+
+def wins(a, b):
+    return 1.0 if a > b else 0.5 if a == b else 0.0
+
+
+def triplet_scores(by_video, column, members=MEMBERS, twin_condition="ipc"):
+    """Per triplet and Chaos member: the four per-triplet values (None where undefined)."""
+    out = defaultdict(dict)
+    for (seed, condition), frames in by_video.items():
+        if condition not in members or (seed, twin_condition) not in by_video:
+            continue
+        twin = by_video[(seed, twin_condition)]
+        shared = [t for t in sorted(frames) if t in twin
+                  and scored(frames[t], column) and scored(twin[t], column)]
+        if not shared:
+            continue
+        s = np.array([frames[t][column] for t in shared], dtype=float)
+        r = np.array([twin[t][column] for t in shared], dtype=float)
+        frame_level = not constant_per_video(by_video, column)
+
+        def share(ts):
+            return float(np.mean([wins(frames[t][column], twin[t][column]) for t in ts])) if ts and frame_level else None
+
+        positives = [t for t in shared if frames[t]["label"] == 1]
+        if not any(f["label"] == 1 for f in frames.values()):
+            out[seed][condition] = {"no_violation": share(shared)}
+            continue
+        if not positives:
+            continue
+        onset = min(t for t in frames if frames[t]["label"] == 1)
+        clean = [t for t in shared if t > onset and frames[t]["label"] == 0]
+        matched, control = share(positives), share(clean)
+        out[seed][condition] = {
+            "video_max": wins(s.max(), r.max()),
+            "video_mean": wins(s.mean(), r.mean()),
+            "matched_frames": matched,
+            "clean_matched": control,
+            "matched_minus_clean": matched - control if matched is not None and control is not None else None,
+            "n_positive_frames": len(positives),
+            "n_clean_frames": len(clean),
+        }
+        if twin_condition == "all_collide":
+            seen = {t: frames[t].get("violation_visible") for t in positives}
+            out[seed][condition].update({
+                "matched_visible": share([t for t in positives if seen[t] == 1]),
+                "matched_hidden": share([t for t in positives if seen[t] == 0]),
+                "matched_early": share([t for t in positives if t < onset + ONSET_WINDOW]),
+                "matched_late": share([t for t in positives if t >= onset + ONSET_WINDOW]),
+                "pre_onset": share([t for t in shared if t < onset]),
+            })
+    return out
+
+
+_constant_cache = {}
+
+
+def constant_per_video(by_video, column):
+    if column not in _constant_cache:
+        _constant_cache[column] = all(
+            len({f[column] for f in frames.values() if scored(f, column)}) <= 1
+            for frames in by_video.values())
+    return _constant_cache[column]
+
+
+def summarise(per_triplet, measure, members, n_resamples, seed):
+    seeds = sorted(s for s in per_triplet if any(per_triplet[s].get(m, {}).get(measure) is not None for m in members))
+    if not seeds:
+        return None
+    # A triplet's value is the mean over the members asked for, so it is the resampling unit.
+    values = np.array([np.mean([per_triplet[s][m][measure] for m in members
+                                if per_triplet[s].get(m, {}).get(measure) is not None]) for s in seeds])
+    rng = np.random.default_rng(seed)
+    boots = values[rng.integers(0, len(values), size=(n_resamples, len(values)))].mean(axis=1)
+    return {"mean": float(values.mean()), "ci": [float(np.percentile(boots, 2.5)), float(np.percentile(boots, 97.5))],
+            "n_triplets": len(seeds)}
+
+
+def paired_main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--predictions", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--columns", default="", help="comma-separated; default every p_ column")
+    ap.add_argument("--resamples", type=int, default=2000)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args()
+
+    rows = json.load(open(args.predictions))["rows"]
+    columns = args.columns.split(",") if args.columns else sorted(
+        {k for r in rows for k in r if k.startswith("p_") or k == "png_bytes"})
+    by_video = defaultdict(dict)
+    for r in rows:
+        by_video[(r["seed"], r["condition"])][int(r["frame_index"])] = r
+    conditions = {condition for _, condition in by_video}
+    design = [k for k, (m, t) in DESIGNS.items() if {t, *m} <= conditions]
+    if len(design) != 1:
+        raise RuntimeError("predictions hold conditions " + str(sorted(conditions)) + ", need ipc and both Chaos members "
+                           "(cloth_triplets) or pass_through and all_collide (cloth_drape)")
+    violating_members, twin_condition = DESIGNS[design[0]]
+
+    measures = ("video_max", "video_mean", "matched_frames", "clean_matched", "matched_minus_clean", "no_violation")
+    if design[0] == "cloth_drape":
+        measures += ("matched_visible", "matched_hidden", "matched_early", "matched_late", "pre_onset")
+    result = {"predictions": os.path.abspath(args.predictions), "n_resamples": args.resamples, "design": design[0],
+              "n_triplets_in_file": len({s for s, _ in by_video}), "columns": {}}
+    for column in columns:
+        per = triplet_scores(by_video, column, violating_members, twin_condition)
+        entry = {}
+        for name, members in (("pooled", violating_members), *((m, (m,)) for m in violating_members)):
+            entry[name] = {m: summarise(per, m, members, args.resamples, args.seed) for m in measures}
+        entry["per_triplet"] = per
+        result["columns"][column] = entry
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w") as fh:
+        json.dump(result, fh, indent=1)
+    for column in columns:
+        p = result["columns"][column]["pooled"]
+        cells = []
+        for m in measures:
+            if p[m]:
+                cells.append(f"{m} {p[m]['mean']:.2f} (n={p[m]['n_triplets']})")
+        print(f"{column:48s} " + "  ".join(cells))
+
+
+COMMANDS = {"check-labels": labels_main, "build-masks": masks_main, "preview-masks": preview_main, "paired": paired_main}
 
 
 if __name__ == "__main__":
