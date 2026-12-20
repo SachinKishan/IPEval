@@ -2,11 +2,19 @@
   Zero-shot 1: V-JEPA 2 surprise
   Zero-shot 2: MLLM prompting
   Probe predictions subset to a zero-shot run's videos
+  Zero-shot 3: diffusion denoising loss, video lists
+  Zero-shot 3: diffusion denoising loss, AnimateDiff scorer
+  Zero-shot 3: diffusion denoising loss, pair accuracy
+  Zero-shot 3: diffusion denoising loss, per-frame contrast against image-only scores
 
 Commands:
   python zero_shot.py surprise ...
   python zero_shot.py mllm ...
   python zero_shot.py subset-predictions ...
+  python zero_shot.py diffusion-manifest ...
+  python zero_shot.py diffusion-loss ...
+  python zero_shot.py diffusion-pairs ...
+  python zero_shot.py diffusion-frames ...
 """
 
 from __future__ import annotations
@@ -1408,7 +1416,836 @@ def subset_main():
     return 0
 
 
-COMMANDS = {"surprise": surprise_main, "mllm": mllm_main, "subset-predictions": subset_main}
+####################################################################################################
+# Zero-shot 3: diffusion denoising loss, video lists
+####################################################################################################
+# Manifests for the diffusion denoising-loss scorer (src/xbench/diffusion_denoising_loss_animatediff.py).
+#
+# One JSON list per run. Each item: video_id (file-safe), pair_id (shared by every video that must see the same noise),
+# group (scenario or "drape"), role ("valid" or "violating"), kind (violation type), and either "mp4" or "frames".
+# On LikePhys one valid video is compared with several violating ones, so pair_id is the subgroup.
+#
+# Usage:
+#   python src/xbench/diffusion_manifests.py likephys --root <LikePhys bench dir> --scenarios ball_drop,flag --out m.json
+#   python src/xbench/diffusion_manifests.py drape --root <cloth_drape dir> --every 25 --out m.json
+#   python src/xbench/diffusion_manifests.py twist --root <cloth_triplets dir> --every 8 --out m.json
+#
+# Twist: each scene (triplet) is simulated with IPC (never violates) and twice with Unreal ChaosFlesh (collisions on, collisions
+# off). The IPC video is the valid one and each ChaosFlesh video is a violating one; all three share pair_id, so they see the
+# same noise. Camera and light are identical within a triplet. A ChaosFlesh video with no violating frame keeps its own kind
+# ("<member>_no_violation"). In the official protocol every window of a scene reuses the same ten noise tensors.
+
+import argparse, csv, json, os, re, sys
+
+import probes as BM  # noqa: E402
+
+DRAPE = re.compile(r"^(d\d+_\d+obj)_(\d+)pass$")
+
+
+def likephys(root, scenarios):
+    videos, pairs = BM.likephys(root)
+    BM.check_likephys(videos, pairs)
+    found = {v["scenario"] for v in videos}
+    missing = sorted(set(scenarios) - found)
+    if missing:
+        raise SystemExit(f"scenarios not in the data: {missing}; available: {sorted(found)}")
+    def rank(path):   # LikePhys evaluator.py L707-713 seeds the noise with seed + position of the subgroup in sorted(os.listdir(scenario_dir))
+        gdir = os.path.dirname(path)
+        return sorted(os.listdir(os.path.dirname(gdir))).index(os.path.basename(gdir))
+    return [{"video_id": v["video_id"].replace("/", "__"), "pair_id": v["unit"], "group": v["scenario"],
+             "role": "valid" if v["violation"] == "valid" else "violating", "kind": v["violation"],
+             "violation_class": v["violation_class"], "noise_seed_offset": rank(v["path"]), "mp4": v["path"]}
+            for v in videos if v["scenario"] in scenarios]
+
+
+def drape(root, every, limit):
+    scenes = {}
+    for name in sorted(os.listdir(root)):
+        m = DRAPE.match(name)
+        if m and os.path.isdir(os.path.join(root, name, "render_config", "frames")):
+            scenes.setdefault(m[1], {})[int(m[2])] = name
+    items = []
+    keep = [s for s in sorted(scenes) if len(scenes[s]) == 2 and 0 in scenes[s]][::every]
+    for scene in keep[:limit] if limit else keep:
+        for k, name in sorted(scenes[scene].items()):
+            fdir = os.path.join(root, name, "render_config", "frames")
+            frames = sorted(os.path.join(fdir, f) for f in os.listdir(fdir) if f.endswith(".png"))
+            labels = [f.rsplit("_", 1)[1][:-4] for f in frames]          # frame_0001_OK.png -> OK
+            items.append({"video_id": name, "pair_id": scene, "group": "drape", "role": "valid" if k == 0 else "violating", "noise_seed_offset": len(items) // 2,
+                          "kind": "pass_through" if k else "valid", "frames": frames,
+                          "frame_labels": [int(x == "INTERSECT") for x in labels]})
+    return items
+
+
+def twist(root, every, limit):
+    rows = list(csv.DictReader(open(os.path.join(root, "manifest.csv"))))
+    dropped = [f"{r['name']}: status {r['status']}" for r in rows if r["status"] != "ok"]
+    scenes = {}
+    for r in rows:
+        if r["status"] == "ok":
+            scenes.setdefault(int(r["triplet_id"]), {})[r["member"]] = r["name"]
+    def load(name):
+        d = os.path.join(root, name, "render_config"); fdir = os.path.join(d, "frames")
+        frames = sorted(os.path.join(fdir, f) for f in os.listdir(fdir) if f.endswith(".png"))
+        lab = sorted(csv.DictReader(open(os.path.join(d, "labels.csv"))), key=lambda r: int(r["frame_index"]))
+        assert len(lab) == len(frames), (name, len(lab), len(frames))
+        for f, r in zip(frames, lab):                         # frame_0012_OK.png must be row frame_index 12 with label OK
+            _, number, label = os.path.basename(f)[:-4].split("_")
+            assert int(number) == int(r["frame_index"]) and label == r["label"], f"{name}: {os.path.basename(f)} against labels.csv row {r['frame_index']},{r['label']}"
+        cam = json.load(open(os.path.join(root, name, "render_config.json")))["camera"]
+        return frames, [int(r["label"] == "INTERSECT") for r in lab], [int(r["violation_visible"]) for r in lab], cam, [int(r["visible_violation_pixels"]) for r in lab]
+    items = []
+    for t in sorted(scenes):
+        if "ipc" not in scenes[t]:
+            dropped.append(f"triplet {t}: no IPC video")
+    keep = [t for t in sorted(scenes) if "ipc" in scenes[t]][::every]
+    for t in keep[:limit] if limit else keep:
+        loaded = {m: load(n) for m, n in scenes[t].items()}
+        assert len({json.dumps(v[3], sort_keys=True) for v in loaded.values()}) == 1, f"triplet {t}: cameras differ"
+        assert not any(loaded["ipc"][1]), f"triplet {t}: the IPC video has violating frames"
+        for m in ("ipc", "chaos_collisions_on", "chaos_collisions_off"):
+            if m not in loaded:
+                dropped.append(f"triplet {t}: no {m} video"); continue
+            frames, labels, visible, _, pixels = loaded[m]
+            # A ChaosFlesh video with no violating frame is kept under its own kind. It is scored against IPC like the others
+            # (a solver-only comparison) and the analysis keeps it out of the violating-pair tables.
+            kind = "valid" if m == "ipc" else m if any(labels) else m + "_no_violation"
+            items.append({"video_id": scenes[t][m], "pair_id": f"t{t:04d}", "group": "twist", "role": "valid" if m == "ipc" else "violating",
+                          "kind": kind, "noise_seed_offset": t,      # the triplet id, so a scene sees the same noise in a short test and in the full run
+                          "frames": frames, "frame_labels": labels, "frame_violation_visible": visible, "frame_visible_violation_pixels": pixels})
+    print(json.dumps({"twist_dropped": dropped, "twist_no_violation_videos": [i["video_id"] for i in items if i["kind"].endswith("_no_violation")]}))
+    return items
+
+
+def dmanifest_main():
+    ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest="which", required=True)
+    a = sub.add_parser("likephys"); a.add_argument("--root", required=True); a.add_argument("--scenarios", required=True); a.add_argument("--out", required=True)
+    b = sub.add_parser("drape"); b.add_argument("--root", required=True); b.add_argument("--every", type=int, default=1)
+    b.add_argument("--limit", type=int, default=0); b.add_argument("--out", required=True)
+    c = sub.add_parser("twist"); c.add_argument("--root", required=True); c.add_argument("--every", type=int, default=1)
+    c.add_argument("--limit", type=int, default=0); c.add_argument("--out", required=True)
+    args = ap.parse_args()
+    items = (likephys(args.root, args.scenarios.split(",")) if args.which == "likephys" else
+             drape(args.root, args.every, args.limit) if args.which == "drape" else twist(args.root, args.every, args.limit))
+    ids = [i["video_id"] for i in items]
+    assert len(ids) == len(set(ids)), "duplicate video ids"
+    json.dump(items, open(args.out, "w"), indent=1)
+    by = {}
+    for i in items:
+        by.setdefault(i["group"], [0, 0])[i["role"] == "violating"] += 1
+    print(json.dumps({"out": args.out, "videos": len(items), "valid_and_violating_per_group": by}))
+
+
+####################################################################################################
+# Zero-shot 3: diffusion denoising loss, AnimateDiff scorer
+####################################################################################################
+# LikePhys-style denoising-loss readout for AnimateDiff SD1.5 (epsilon prediction). No training.
+#
+# Two protocols:
+#   official   What the LikePhys evaluator does (github.com/YuanJianhao508/LikePhys, commit b482cc9): float16, one noise
+#              draw per timestep from a generator seeded with seed + subgroup rank, and the network input divided by
+#              sqrt(sigma_999^2 + 1) at EVERY timestep (the scheduler's step index is never reset). The score is the
+#              float16 MSE between the noise and the guided prediction, averaged over ten timesteps.
+#              The same noise is also run through the correct input scaling ("rescaled"), so the two can be compared
+#              directly; they must agree at t = 999.
+#   corrected  float32, correct input scaling, noise seeded per (seed, pair, clip, timestep, draw) so more draws nest.
+#
+# One JSON per video with losses per timestep and latent frame for the prompt, the negative prompt and their guided
+# mix, plus VAE-only controls. Resumable: a video is skipped when its stored hash matches (config, inputs, code, versions).
+# Manifest: see diffusion_manifests.py.
+
+import argparse, hashlib, json, os, sys, time
+import numpy as np
+import torch
+import torch.nn.functional as Fn
+from PIL import Image
+
+OFFICIAL_T = "999,899,799,699,599,499,399,299,199,99"   # evaluator.py L363-373: set_timesteps is never called
+NEGATIVE = "worst quality, inconsistent motion, blurry, jittery, distorted"                 # evaluator.py L73
+PROMPTS = {  # evaluator.py get_prompt, L34-75, verbatim; keys are our data folder names without "_videos"
+    "ball_drop": "ball dropping and colliding with the ground, in empty background",
+    "ball_collision": "two balls colliding with each other",
+    "block_slide": "a block sliding on a slope",
+    "flag": "a piece of cloth waving in the wind",                         # "Cloth Waving" in LikePhys Table 1
+    "cloth_drape": "a piece of cloth dropping to the obstacle on the ground",
+}
+EXPECTED_FRAMES = {"drape": 101, "twist": 126}                          # LikePhys groups: any length of at least num_frames
+
+
+def dloss_load_frames(item):
+    if "frames" in item:
+        return [Image.open(p).convert("RGB") for p in item["frames"]]
+    from diffusers.utils import load_video                 # imageio reader; returns PIL images
+    return [f.convert("RGB") for f in load_video(item["mp4"])]
+
+
+def clip_indices(n, a):
+    if a.clips == "whole":                                  # evaluator.py L94-97
+        return [np.round(np.linspace(0, n - 1, a.num_frames)).astype(int).tolist()]
+    span = (a.num_frames - 1) * a.stride + 1                # fixed-stride windows
+    return [list(range(s, s + span, a.stride)) for s in range(0, n - span + 1, a.hop)]
+
+
+def to_tensor(frames, size):                                # [F, 3, H, W] in [-1, 1]; plain resize, no crop
+    arr = np.stack([np.asarray(f if f.size == (size, size) else f.resize((size, size), Image.BICUBIC), np.float32) for f in frames])
+    return torch.from_numpy(arr).permute(0, 3, 1, 2) / 127.5 - 1.0
+
+
+def alphas_cumprod(cfg, schedule):
+    """scaled_linear: the base model's scheduler config (Realistic Vision; what the LikePhys evaluator runs with).
+    linear: what the AnimateDiff motion module was trained and is sampled with (AnimateDiff configs/training/v1/training.yaml
+    and configs/inference/inference-v2.yaml: beta_schedule "linear", same beta_start and beta_end)."""
+    assert cfg["beta_schedule"] == "scaled_linear" and cfg.get("prediction_type", "epsilon") == "epsilon", dict(cfg)
+    assert abs(cfg["beta_start"] - 0.00085) < 1e-9 and abs(cfg["beta_end"] - 0.012) < 1e-9, dict(cfg)
+    n = cfg["num_train_timesteps"]
+    betas = (torch.linspace(cfg["beta_start"] ** 0.5, cfg["beta_end"] ** 0.5, n, dtype=torch.float32) ** 2 if schedule == "scaled_linear"
+             else torch.linspace(cfg["beta_start"], cfg["beta_end"], n, dtype=torch.float32))
+    return torch.cumprod(1.0 - betas, 0)
+
+
+def sha(*parts):
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(p if isinstance(p, bytes) else str(p).encode())
+    return h.hexdigest()
+
+
+def inputs_signature(item):
+    paths = item.get("frames") or [item["mp4"]]
+    return sha(*[f"{p}:{os.path.getsize(p)}" for p in paths])
+
+
+def atomic_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+@torch.no_grad()
+def dloss_main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--protocol", choices=("official", "corrected"), required=True)
+    ap.add_argument("--adapter", default="guoyww/animatediff-motion-adapter-v1-5-2")        # evaluator.py L883
+    ap.add_argument("--base", default="SG161222/Realistic_Vision_V5.1_noVAE")                # evaluator.py L884-885
+    ap.add_argument("--drape-prompt", "--ipeval-prompt", dest="drape_prompt", default=None, help="text prompt for the IPEval groups (drape, twist); '' is the empty prompt")
+    ap.add_argument("--guidance", type=float, default=7.5)                                   # evaluator.py L888
+    ap.add_argument("--timesteps", default=OFFICIAL_T)
+    ap.add_argument("--n-noise", type=int, default=1); ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--num-frames", type=int, default=16); ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--clips", choices=("whole", "windows"), default="whole")
+    ap.add_argument("--stride", type=int, default=3); ap.add_argument("--hop", type=int, default=24)
+    ap.add_argument("--self-check-videos", type=int, default=0, help="for the first N videos: recompute and require identical losses, and score a frame-shuffled copy")
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--beta-schedule", choices=("scaled_linear", "linear"), default="scaled_linear", help="noise schedule of the corrected protocol; the official protocol uses scaled_linear")
+    ap.add_argument("--spatial-map", type=int, default=0, help="if N > 0: also save the squared error on an N x N grid per latent frame (guided and prompt) to <video_id>.spatial_loss.npz")
+    a = ap.parse_args()
+    official = a.protocol == "official"
+    if official:
+        assert a.n_noise == 1 and a.timesteps == OFFICIAL_T and a.beta_schedule == "scaled_linear", "the official protocol fixes these"   # --clips windows keeps the official scoring and applies it to fixed-stride windows (not part of LikePhys)
+    os.makedirs(a.out, exist_ok=True)
+    torch.backends.cudnn.deterministic = True; torch.backends.cudnn.benchmark = False
+
+    import diffusers
+    from diffusers import AnimateDiffPipeline, MotionAdapter
+    from diffusers.utils.torch_utils import randn_tensor
+    dev = torch.device("cuda"); dt = torch.float16 if official else torch.float32
+    gpu = torch.cuda.get_device_name(0)
+    config = {k: v for k, v in vars(a).items() if k not in ("manifest", "out", "limit", "self_check_videos")}
+    env = {"torch": torch.__version__, "diffusers": diffusers.__version__, "gpu": gpu, "script_sha256": sha(open(os.path.abspath(__file__), "rb").read())}
+    print(json.dumps({"config": config, "env": env}), flush=True)
+
+    adapter = MotionAdapter.from_pretrained(a.adapter, torch_dtype=dt)
+    pipe = AnimateDiffPipeline.from_pretrained(a.base, motion_adapter=adapter, torch_dtype=dt).to(dev)
+    pipe.vae.enable_slicing()                                # evaluator.py L889
+    unet, vae, sf = pipe.unet.eval(), pipe.vae.eval(), pipe.vae.config.scaling_factor
+    ac = alphas_cumprod(pipe.scheduler.config, a.beta_schedule)
+    sigma = ((1 - ac) / ac).sqrt()                           # float32 table, sigma[t] for training timestep t
+    divisor = float((sigma[-1] ** 2 + 1) ** 0.5)             # what the official run divides by at every timestep
+    ts = [int(t) for t in a.timesteps.split(",")]
+    print(json.dumps({"scaling_factor": sf, "sigma": {t: round(float(sigma[t]), 4) for t in ts}, "official_divisor": round(divisor, 4),
+                      "unet_dtype": str(unet.dtype), "vae_dtype": str(vae.dtype)}), flush=True)
+    assert abs(sf - 0.18215) < 1e-6 and (a.beta_schedule != "scaled_linear" or abs(divisor - 14.649) < 0.01), (sf, divisor)
+
+    emb_cache = {}
+    def embeddings(group):
+        if group not in emb_cache:
+            if group in ("drape", "twist"):
+                assert a.drape_prompt is not None, "pass --ipeval-prompt for the drape and twist groups"
+                prompt = a.drape_prompt
+            else:
+                prompt = PROMPTS[group]                      # unknown group fails here
+            c, n = pipe.encode_prompt(prompt, dev, 1, True, NEGATIVE)   # diffusers 0.31: (prompt_embeds, negative_prompt_embeds)
+            assert c.shape == (1, 77, 768) and n.shape == c.shape, (c.shape, n.shape)
+            emb_cache[group] = (prompt, c.repeat_interleave(a.num_frames, dim=0), n.repeat_interleave(a.num_frames, dim=0))
+            print(json.dumps({"group": group, "prompt": prompt}), flush=True)
+        return emb_cache[group]
+
+    def guided(x_t, t, emb_c, emb_n):
+        tt = torch.tensor([t], device=dev)
+        e_c = unet(x_t.to(dt), tt, encoder_hidden_states=emb_c).sample
+        e_n = unet(x_t.to(dt), tt, encoder_hidden_states=emb_n).sample
+        return e_c, e_n, e_n + a.guidance * (e_c - e_n)      # evaluator.py L572-575: "uncond" is the negative-prompt branch
+
+    def entry(t, k, scaling, eps, outs):
+        e_c, e_n, e_g = outs
+        per = lambda e: ((eps.float() - e.float()) ** 2).mean(dim=(0, 1, 3, 4)).tolist()   # noqa: E731  one value per latent frame
+        rec = {"t": t, "noise": k, "scaling": scaling, "prompt": per(e_c), "negative": per(e_n), "guided": per(e_g),
+               "guided_mse_native_dtype": float(Fn.mse_loss(eps.to(e_g.dtype), e_g, reduction="mean").item())}   # evaluator.py L582-584, L600
+        assert all(np.isfinite(rec[v]).all() for v in ("prompt", "negative", "guided")), "non-finite loss"
+        if a.spatial_map:                                    # [2 (guided, prompt), F, N, N]: channel mean, then area mean over each grid cell
+            grid = lambda e: Fn.adaptive_avg_pool2d(((eps.float() - e.float()) ** 2).mean(dim=(0, 1)), a.spatial_map)   # noqa: E731
+            maps.append(torch.stack([grid(e_g), grid(e_c)]).cpu().numpy().astype(np.float16))
+        return rec
+
+    maps = []                                                # filled by entry() in call order: clips, then timesteps, then draws, then scalings
+
+    def score(item, frames, shuffle=False):
+        prompt, emb_c, emb_n = embeddings(item["group"])
+        clips = []; maps.clear()
+        for c, idx in enumerate(clip_indices(len(frames), a)):
+            order = list(np.random.default_rng(0).permutation(len(idx))) if shuffle else list(range(len(idx)))
+            x = to_tensor([frames[idx[j]] for j in order], a.size).to(dev, dt)
+            z = vae.encode(x).latent_dist.mode() * sf        # animatediff_pipeline.py L593-601
+            assert z.shape == (a.num_frames, 4, a.size // 8, a.size // 8), z.shape
+            recon = vae.decode(z / sf).sample.float()
+            vae_mse = ((recon - x.float()) ** 2).mean(dim=(1, 2, 3)).tolist()     # VAE-only control, per frame
+            latent_sq = (z.float() ** 2).mean(dim=(1, 2, 3)).tolist()             # latent energy control, per frame
+            latent_std = float(z.float().std())
+            z = z.permute(1, 0, 2, 3)[None]                  # [1, 4, F, h, w]
+            losses, nh = [], hashlib.sha256()
+            if official:                                     # evaluator.py L118, L375, L707-713: one CPU generator per video
+                gen = torch.Generator().manual_seed(a.seed + int(item["noise_seed_offset"]))
+            for t in ts:
+                for k in range(a.n_noise):
+                    if official:
+                        eps = randn_tensor(tuple(z.shape), generator=gen, device=dev, dtype=dt)
+                        nh.update(eps.float().cpu().numpy().tobytes())
+                        s16 = sigma[t].to(dev, dt)
+                        losses.append(entry(t, k, "official", eps, guided((z + eps * s16) / divisor, t, emb_c, emb_n)))
+                        losses.append(entry(t, k, "rescaled", eps, guided((z + eps * s16) / float((sigma[t] ** 2 + 1) ** 0.5), t, emb_c, emb_n)))
+                    else:
+                        g = torch.Generator("cpu").manual_seed(int(sha(f"{a.seed}|{item['pair_id']}|{c}|{t}|{k}")[:8], 16))
+                        eps = torch.randn(tuple(z.shape), generator=g, dtype=torch.float32)
+                        nh.update(eps.numpy().tobytes()); eps = eps.to(dev)
+                        x_t = ac[t].sqrt().item() * z.float() + (1 - ac[t]).sqrt().item() * eps
+                        losses.append(entry(t, k, "corrected", eps, guided(x_t, t, emb_c, emb_n)))
+            labels = item.get("frame_labels")
+            clips.append({"clip": c, "frame_positions": [int(idx[j]) for j in order], "noise_sha256": nh.hexdigest(), "vae_mse": vae_mse,
+                          "latent_sq": latent_sq, "latent_std": latent_std, "losses": losses,
+                          "frame_labels": [labels[idx[j]] for j in order] if labels else None})
+        return prompt, clips
+
+    items = json.load(open(a.manifest))
+    if a.limit:
+        items = items[:a.limit]
+    done = 0
+    for n_item, item in enumerate(items):
+        assert "/" not in item["video_id"], item["video_id"]
+        dest = os.path.join(a.out, item["video_id"] + ".json")
+        vhash = sha(json.dumps(config, sort_keys=True), json.dumps(env, sort_keys=True), item["pair_id"], item.get("noise_seed_offset"), inputs_signature(item))[:24]
+        if os.path.exists(dest) and json.load(open(dest)).get("video_hash") == vhash:
+            continue                                         # resumable per video
+        t0 = time.time(); frames = dloss_load_frames(item)
+        want = EXPECTED_FRAMES.get(item["group"])              # LikePhys videos have 56 or 60 frames; evaluator.py L94-97 samples 16 from whatever length it finds
+        assert (len(frames) == want) if want else (len(frames) >= a.num_frames), f"{item['video_id']}: {len(frames)} frames, expected {want or 'at least %d' % a.num_frames}"
+        src_size = frames[0].size                            # LikePhys sources are 512 or 1024 square; evaluator.py L88 resizes each frame to 512x512 with the PIL default filter (bicubic), as to_tensor does
+        assert src_size[0] == src_size[1] and src_size[0] >= a.size and all(f.size == src_size for f in frames), f"{item['video_id']}: frame size {src_size}"
+        prompt, clips = score(item, frames)
+        if a.spatial_map:                                    # written before the JSON, which marks the video as finished
+            n_entries = len(clips[0]["losses"])
+            arr = np.stack(maps).reshape(len(clips), n_entries, 2, a.num_frames, a.spatial_map, a.spatial_map)
+            for c in clips:                                  # the mean of a frame's grid is that frame's loss
+                for j, l in enumerate(c["losses"]):
+                    for v, name in enumerate(("guided", "prompt")):
+                        assert np.allclose(arr[c["clip"], j, v].astype(np.float64).mean(axis=(1, 2)), l[name], rtol=5e-3, atol=1e-4), f"spatial map does not average to the frame loss ({name})"
+            tmp = os.path.join(a.out, item["video_id"] + ".spatial_loss.tmp.npz")
+            np.savez_compressed(tmp, loss=arr, variants=np.array(["guided", "prompt"]), t=np.array([l["t"] for l in clips[0]["losses"]]),
+                                scaling=np.array([l["scaling"] for l in clips[0]["losses"]]), frame_positions=np.array([c["frame_positions"] for c in clips]))
+            os.replace(tmp, os.path.join(a.out, item["video_id"] + ".spatial_loss.npz"))
+        rec = {"video_id": item["video_id"], "pair_id": item["pair_id"], "group": item["group"], "role": item["role"], "kind": item["kind"],
+               "n_frames": len(frames), "source_frame_size": list(src_size), "prompt": prompt, "config": config, "env": env, "video_hash": vhash, "clips": clips}
+        if n_item < a.self_check_videos:                     # same-process replica, and a frame-shuffled copy
+            _, again = score(item, frames)
+            same = all(x["losses"] == y["losses"] for x, y in zip(clips, again))
+            _, shuf = score(item, frames, shuffle=True)
+            key = "official" if official else "corrected"
+            m = lambda cl, v="guided": float(np.mean([np.mean(l[v]) for c in cl for l in c["losses"] if l["scaling"] == key]))   # noqa: E731
+            rec["self_check"] = {"replica_identical": bool(same), "guided_ordered": m(clips), "guided_shuffled": m(shuf),
+                                 "prompt_ordered": m(clips, "prompt"), "prompt_shuffled": m(shuf, "prompt")}
+            print(json.dumps({"self_check": rec["self_check"], "video": item["video_id"]}), flush=True)
+            assert same, "replica in the same process gave different losses"
+        atomic_json(dest, rec); done += 1
+        if official:                                          # free check: both scalings are the same computation at t = 999
+            a0 = [l for l in clips[0]["losses"] if l["t"] == 999]
+            gap = abs(a0[0]["guided_mse_native_dtype"] - a0[1]["guided_mse_native_dtype"])
+            assert gap < 1e-3, f"official and rescaled losses differ at t=999 by {gap}"
+        print(json.dumps({"video": item["video_id"], "clips": len(clips), "latent_std": round(clips[0]["latent_std"], 4), "seconds": round(time.time() - t0, 1),
+                          "peak_gpu_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 1)}), flush=True)
+    print(json.dumps({"scored_now": done, "videos_in_manifest": len(items)}), flush=True)
+
+
+####################################################################################################
+# Zero-shot 3: diffusion denoising loss, pair accuracy
+####################################################################################################
+# Pair scores from the per-video denoising losses written by diffusion_denoising_loss_animatediff.py.
+#
+# A pair is one valid video and one violating video with the same pair_id. Scores are means over timesteps, noise
+# draws, clips and latent frames. Keys are "<input scaling>/<variant>", for example "official/guided_mse_native_dtype"
+# (the LikePhys score), "rescaled/guided", "corrected/prompt". Reported per group:
+#   acc           share of pairs where the violating video has the higher loss, ties one half, 95% bootstrap over pair_ids
+#   ppe_official  LikePhys Plausibility Preference Error: 100 x share of pairs with valid > violating, strictly
+#                 (evaluator.py L772: a tie counts as correct)
+#   ties, fragile pairs with equal scores, and pairs whose gap is under 1e-3
+# Also: the same measure for VAE reconstruction error and latent energy (no diffusion model), accuracy per timestep,
+# and hard failures when videos are missing, a unit lacks its valid video, or a pair saw different noise.
+#
+# Usage: python src/xbench/diffusion_denoising_loss_analysis.py --manifest m.json --losses <dir> --out summary.json
+
+import argparse, json, os, sys
+import numpy as np
+
+VARIANTS = ("guided_mse_native_dtype", "guided", "prompt", "negative")
+TARGET = {"ball_drop": (60.0, 36, 60), "ball_collision": (63.3, 38, 60), "block_slide": (65.0, 39, 60), "flag": (78.6, 55, 70)}  # LikePhys Table 1, AnimateDiff: PPE, errors, pairs
+
+
+def video_scores(rec, clips=None):
+    """Scores for one video, or for a subset of its clips (clips = list of clip records)."""
+    rec = rec if clips is None else {"clips": clips}
+    out = {}
+    L = [l for c in rec["clips"] for l in c["losses"]]
+    for sc in sorted({l["scaling"] for l in L}):
+        for v in VARIANTS:
+            out[f"{sc}/{v}"] = float(np.mean([np.mean(l[v]) for l in L if l["scaling"] == sc]))
+        for t in sorted({l["t"] for l in L}):
+            out[f"{sc}/guided@t{t}"] = float(np.mean([np.mean(l["guided"]) for l in L if l["scaling"] == sc and l["t"] == t]))
+    out["vae_mse"] = float(np.mean([np.mean(c["vae_mse"]) for c in rec["clips"]]))
+    out["latent_sq"] = float(np.mean([np.mean(c["latent_sq"]) for c in rec["clips"]]))
+    return out
+
+
+def accuracy(pairs, key, rng, n_boot=2000):
+    """pairs: list of (pair_id, valid scores, violating scores). Bootstrap resamples pair_ids."""
+    hit, gaps = {}, []
+    for pid, a, b in pairs:
+        hit.setdefault(pid, []).append(1.0 if b[key] > a[key] else 0.5 if b[key] == a[key] else 0.0); gaps.append(b[key] - a[key])
+    ids = sorted(hit); per = [hit[i] for i in ids]; gaps = np.array(gaps)
+    bs = [np.mean([x for j in rng.integers(0, len(ids), len(ids)) for x in per[j]]) for _ in range(n_boot)]
+    lo, hi = np.percentile(bs, [2.5, 97.5])
+    errors = int((gaps < 0).sum())                      # valid strictly higher: the official error count
+    return {"acc": float(np.mean([x for h in per for x in h])), "ci": [float(lo), float(hi)], "n_pairs": len(gaps), "n_units": len(ids),
+            "ppe_official": round(100 * errors / len(gaps), 1), "errors_official": errors, "ties": int((gaps == 0).sum()),
+            "fragile_abs_gap_below_1e-3": int((np.abs(gaps) < 1e-3).sum()), "median_abs_gap": float(np.median(np.abs(gaps)))}
+
+
+MIN_VIOLATING_FRAMES = 4      # of the 16 sampled frames; fixed before any twist or drape result was seen
+
+
+def window_class(item, clip):
+    """Class of one window of a violating video, from its frame labels.
+    clean: no frame between the window's first and last frame is labelled as intersecting (sampled or not).
+    violating: at least MIN_VIOLATING_FRAMES of the sampled frames show a visible violation (frame_violation_visible when
+    the manifest has it, the intersection label otherwise). Everything else is mixed and is left out of both classes."""
+    pos = clip["frame_positions"]; labels = item["frame_labels"]; visible = item.get("frame_violation_visible", labels)
+    if not any(labels[min(pos):max(pos) + 1]):
+        return "clean"
+    return "violating" if sum(bool(visible[i]) for i in pos) >= MIN_VIOLATING_FRAMES else "mixed"
+
+
+def window_pairs(units, recs):
+    """Per window class: (pair_id, valid-window scores, violating-window scores), the same window position in both videos."""
+    out, counts = {"clean": [], "violating": []}, {}
+    for pid, u in sorted(units.items()):
+        if len(u["valid"]) != 1:
+            continue
+        va = {c["clip"]: c for c in recs[u["valid"][0]["video_id"]]["clips"]}
+        for it in u["violating"]:
+            if not it.get("frame_labels"):
+                continue
+            for c in recs[it["video_id"]]["clips"]:
+                k = window_class(it, c); counts[(it["kind"], k)] = counts.get((it["kind"], k), 0) + 1
+                if k in out and c["clip"] in va and sorted(va[c["clip"]]["frame_positions"]) == sorted(c["frame_positions"]):
+                    out[k].append((pid, video_scores(None, [va[c["clip"]]]), video_scores(None, [c]), it["kind"]))
+    return out, {f"{a}/{b}": n for (a, b), n in sorted(counts.items())}
+
+
+def dpairs_main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", required=True); ap.add_argument("--losses"); ap.add_argument("--out")
+    ap.add_argument("--census", action="store_true", help="no losses needed: count windows per kind and class from the manifest labels")
+    ap.add_argument("--num-frames", type=int, default=16); ap.add_argument("--stride", type=int, default=3); ap.add_argument("--hop", type=int, default=12)
+    a = ap.parse_args()
+    items = json.load(open(a.manifest)); rng = np.random.default_rng(0)
+    if a.census:
+        span = (a.num_frames - 1) * a.stride + 1; counts, scenes = {}, {}
+        for it in items:
+            if it["role"] == "violating" and it.get("frame_labels"):
+                starts = list(range(0, len(it["frame_labels"]) - span + 1, a.hop))
+                for st in starts:
+                    k = (it["kind"], window_class(it, {"frame_positions": list(range(st, st + span, a.stride))}))
+                    counts[k] = counts.get(k, 0) + 1; scenes.setdefault(k, set()).add(it["pair_id"])
+        print(json.dumps({"window_census": {f"{k[0]}/{k[1]}": {"windows": n, "scenes": len(scenes[k])} for k, n in sorted(counts.items())},
+                          "windows_per_video": len(starts), "last_frame_index": starts[-1] + span - 1, "min_violating_frames": MIN_VIOLATING_FRAMES}))
+        return
+    assert a.losses and a.out, "--losses and --out are required without --census"
+    recs, missing = {}, []
+    for it in items:
+        p = os.path.join(a.losses, it["video_id"] + ".json")
+        if os.path.exists(p):
+            recs[it["video_id"]] = json.load(open(p))
+        else:
+            missing.append(it["video_id"])
+    noise, positions = {}, {}
+    for it in items:
+        if it["video_id"] in recs:
+            cl = recs[it["video_id"]]["clips"]
+            noise.setdefault(it["pair_id"], set()).add(tuple(c["noise_sha256"] for c in cl))
+            positions.setdefault(it["pair_id"], set()).add(json.dumps([c["frame_positions"] for c in cl]))
+    bad_noise = sorted(k for k, v in noise.items() if len(v) != 1)
+    bad_positions = sorted(k for k, v in positions.items() if len(v) != 1)
+    groups = {}
+    for it in items:
+        if it["video_id"] in recs:
+            groups.setdefault(it["group"], {}).setdefault(it["pair_id"], {"valid": [], "violating": []})[it["role"]].append(it)
+    bad_units = sorted(pid for units in groups.values() for pid, u in units.items() if len(u["valid"]) != 1 or not u["violating"])
+    summary = {"n_videos": len(recs), "missing": missing, "pairs_with_different_noise": bad_noise, "pairs_with_different_frame_positions": bad_positions,
+               "units_without_one_valid_video": bad_units, "video_hashes": len({r["video_hash"] for r in recs.values()}),
+               "env": sorted({json.dumps(r["env"], sort_keys=True) for r in recs.values()}), "self_checks": [r["self_check"] for r in recs.values() if "self_check" in r],
+               "groups": {}}
+    pooled = {}
+    for g, units in sorted(groups.items()):
+        pairs, kinds = [], {}
+        for pid, u in sorted(units.items()):
+            if len(u["valid"]) != 1:
+                continue
+            va = video_scores(recs[u["valid"][0]["video_id"]])
+            for it in u["violating"]:
+                vb = video_scores(recs[it["video_id"]]); kinds.setdefault(it["kind"], []).append((pid, va, vb))
+                if not it["kind"].endswith("_no_violation"):          # solver-only comparisons stay out of the violating-pair table
+                    pairs.append((pid, va, vb))
+        if not pairs:
+            continue
+        res = {k: accuracy(pairs, k, rng) for k in sorted(pairs[0][1])}
+        primary = "official/guided_mse_native_dtype" if "official/guided_mse_native_dtype" in res else "corrected/guided"
+        res["primary"] = primary; res["by_kind_primary"] = {k: accuracy(v, primary, rng) for k, v in sorted(kinds.items())}
+        if g in TARGET:
+            res["likephys_table1"] = {"ppe": TARGET[g][0], "errors": TARGET[g][1], "pairs": TARGET[g][2]}
+            pooled.setdefault("errors", 0); pooled["errors"] += res[primary]["errors_official"]; pooled["pairs"] = pooled.get("pairs", 0) + res[primary]["n_pairs"]
+        if any(len(recs[it["video_id"]]["clips"]) > 1 for u in units.values() for it in u["violating"]):
+            wp, counts = window_pairs(units, recs)        # windowed runs: violating windows against clean windows of the same pairs
+            res["windows"] = {"window_counts_by_kind_and_class": counts, "min_violating_frames": MIN_VIOLATING_FRAMES}
+            for cls, lst in wp.items():
+                for kind in ["all"] + sorted({x[3] for x in lst}):
+                    sub = [x[:3] for x in lst if kind == x[3] or (kind == "all" and not x[3].endswith("_no_violation"))]
+                    if sub:
+                        res["windows"][f"{cls}/{kind}"] = {k: accuracy(sub, k, rng) for k in sorted(sub[0][1]) if "@t" not in k}
+        summary["groups"][g] = res
+        r = res[primary]; tgt = TARGET.get(g)
+        print(f"{g:15s} {primary}: errors {r['errors_official']}/{r['n_pairs']} PPE {r['ppe_official']:5.1f}" + (f"  (Table 1: {tgt[1]}/{tgt[2]} = {tgt[0]})" if tgt else "")
+              + f"  acc {r['acc']:.3f} [{r['ci'][0]:.3f}, {r['ci'][1]:.3f}] ties {r['ties']} fragile {r['fragile_abs_gap_below_1e-3']}")
+        for name, w in sorted(res.get("windows", {}).items()):
+            if "/" in name and primary in w:
+                print(f"{'':15s} windows {name:32s} {primary}: acc {w[primary]['acc']:.3f} [{w[primary]['ci'][0]:.3f}, {w[primary]['ci'][1]:.3f}] n {w[primary]['n_pairs']} windows, {w[primary]['n_units']} scenes"
+                      + "".join(f" | {k} acc {w[k]['acc']:.3f}" for k in ("rescaled/prompt", "corrected/prompt") if k in w and k != primary) + f" | vae_mse acc {w['vae_mse']['acc']:.3f}")
+        for k in ("official/guided", "rescaled/guided", "rescaled/prompt", "corrected/guided", "corrected/prompt", "corrected/negative", "vae_mse", "latent_sq"):
+            if k in res and k != primary:
+                print(f"{'':15s} {k:22s} acc {res[k]['acc']:.3f} [{res[k]['ci'][0]:.3f}, {res[k]['ci'][1]:.3f}]  PPE {res[k]['ppe_official']:5.1f}")
+    if pooled:
+        pooled["ppe"] = round(100 * pooled["errors"] / pooled["pairs"], 1); pooled["likephys_table1"] = {"errors": 168, "pairs": 250, "ppe": 67.2}
+        summary["pooled_replication"] = pooled; print("pooled replication scenarios:", json.dumps(pooled))
+    json.dump(summary, open(a.out, "w"), indent=1)
+    problems = {"missing": len(missing), "pairs_with_different_noise": len(bad_noise), "pairs_with_different_frame_positions": len(bad_positions), "units_without_one_valid_video": len(bad_units)}
+    print(json.dumps({"videos": len(recs), **problems}))
+    # Different frame positions within a pair are not fatal for LikePhys: its videos differ in length (56 or 60 frames) and the
+    # official evaluator compares them anyway. For the IPEval groups (drape, twist) a mismatch is an error.
+    ipeval_pairs = {it["pair_id"] for it in items if it["group"] in ("drape", "twist")}
+    bad_ipeval_positions = [p for p in bad_positions if p in ipeval_pairs]
+    if bad_ipeval_positions:
+        print(json.dumps({"ipeval_pairs_with_different_frame_positions": bad_ipeval_positions}))
+    if bad_ipeval_positions or any(v for k, v in problems.items() if k != "pairs_with_different_frame_positions"):
+        sys.exit(3)
+
+
+####################################################################################################
+# Zero-shot 3: diffusion denoising loss, per-frame contrast against image-only scores
+####################################################################################################
+# Window and per-frame analysis of the windowed denoising losses (twist: IPC against each ChaosFlesh video of a scene).
+#
+# Input: the manifest and the per-video JSON files written by diffusion_denoising_loss_animatediff.py --clips windows.
+# Every statistic is computed the same way for the model's loss and for scores that cannot know about intersections
+# (the "blind" scores): PNG file size, Laplacian roughness, pixel motion (from the frames), and VAE reconstruction error
+# and latent energy (stored by the scorer). 95% intervals are bootstraps over scenes; a model-minus-floor interval uses
+# the same resampled scenes for the model and for the blind scores.
+#
+# Per window (a ChaosFlesh window and the IPC window at the same frames, same noise):
+#   d[f]      score of the ChaosFlesh frame minus score of the IPC frame, for each of the 16 sampled frames
+#   hit       1 if the mean of d is positive (ChaosFlesh has the higher score), 0.5 if zero, else 0
+#   rel_gap   mean of d divided by the IPC window mean
+# Window classes, from the frame labels of the ChaosFlesh video:
+#   never           the video has no intersecting frame at all (solver-only comparison)
+#   clean_before    no intersecting frame inside the window span, and none earlier in the video
+#   clean_after     no intersecting frame inside the window span, but some earlier (the cloth has already passed through itself)
+#   violating       at least T sampled frames show a visible violation (T = 4 is the stated threshold; 1 and 8 are also reported)
+#   mixed           everything else
+# Statistics per ChaosFlesh condition and score:
+#   frame_contrast_auc   HEADLINE. In windows with at least 4 visible-violating and at least 4 unlabelled sampled frames: the
+#                        probability that d on a violating frame exceeds d on a clean frame of the same window (ties one half),
+#                        averaged over windows. 0.5 means the gap does not move with the violation. It has no unit, so the
+#                        model and the blind scores can be compared directly.
+#   frame_contrast_rel   the same windows: mean d on violating frames minus mean d on clean frames, divided by the IPC window mean
+#   acc/<class>          share of windows with hit, per class; also per window position
+#   d_pos                accuracy in violating windows minus accuracy in clean_before windows, within window position,
+#                        positions weighted by min(n violating, n clean)
+#   dose_frames, dose_pixels   Spearman correlation between rel_gap and the number of visible-violating sampled frames
+#                        (or the summed visible violation pixels), within window position, positions weighted by window count
+#   frame_contrast_auc/<group>   the same, for three groups of contrast windows: all_later (every violating frame comes after every
+#                        clean frame), all_earlier (every violating frame comes before every clean frame), interleaved
+# The blind score "frame_time" is the frame index itself (a placebo for anything that only drifts with time). Model keys ending
+# in "@low_noise" (t <= 299) and "@high_noise" (t >= 399) are the same loss restricted to those timesteps.
+# Floors: for the auc and the accuracies, 0.5 + the largest |blind - 0.5|; for d_pos and the dose checks, the largest |blind|.
+# A blind score that separates the frames in either direction counts against the model.
+#
+# Usage: python src/xbench/diffusion_window_contrast_analysis.py --manifest m.json --losses <dir> --out summary.json
+#            [--frames-root <local folder with the same video folders>] [--blind-cache blind.json]
+
+import argparse, json, os
+import numpy as np
+
+MODEL_VARIANTS = ("guided", "prompt", "negative")          # stored per frame; "official/guided" is the per-frame form of the LikePhys score
+STORED_BLIND = ("vae_mse", "latent_sq")
+FRAME_BLIND = ("png_bytes", "laplacian_roughness", "pixel_motion")
+TIME_GROUPS = ("all_later", "all_earlier", "interleaved")
+THRESHOLDS = (1, 4, 8); PRIMARY_THRESHOLD = 4; MIN_FRAMES_PER_SIDE = 4
+
+
+def blind_frame_scores(paths):
+    """Per frame of one video: PNG bytes, mean |Laplacian| of the grey image, mean |difference to the previous frame|."""
+    from PIL import Image
+    grey = [np.asarray(Image.open(p).convert("L"), np.float32) for p in paths]
+    lap = [float(np.abs(4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]).mean()) for g in grey]
+    mot = [float(np.abs(grey[i] - grey[i - 1]).mean()) for i in range(1, len(grey))]
+    return {"png_bytes": [float(os.path.getsize(p)) for p in paths], "laplacian_roughness": lap, "pixel_motion": [mot[0]] + mot}
+
+
+def dframes_window_class(labels, visible, pos, threshold):
+    if not any(labels):
+        return "never"
+    lo, hi = min(pos), max(pos)
+    if not any(labels[lo:hi + 1]):
+        return "clean_after" if any(labels[:lo]) else "clean_before"
+    return "violating" if sum(bool(visible[i]) for i in pos) >= threshold else "mixed"
+
+
+def frame_scores(rec_clip, blind, pos, violating_video):
+    """All per-frame scores of one window: {key: array of 16}."""
+    out = {}
+    for sc in sorted({l["scaling"] for l in rec_clip["losses"]}):
+        for v in MODEL_VARIANTS:
+            L = [l for l in rec_clip["losses"] if l["scaling"] == sc]
+            out[f"{sc}/{v}"] = np.mean([l[v] for l in L], axis=0)
+            for band, keep in (("low_noise", lambda t: t <= 299), ("high_noise", lambda t: t >= 399)):
+                sub = [l[v] for l in L if keep(l["t"])]
+                if sub:
+                    out[f"{sc}/{v}@{band}"] = np.mean(sub, axis=0)
+    out["frame_time"] = np.asarray(pos, float) if violating_video else np.zeros(len(pos))   # the gap d is then the frame index
+    for k in STORED_BLIND:
+        out[k] = np.asarray(rec_clip[k], float)
+    for k in FRAME_BLIND:
+        if blind is not None:
+            out[k] = np.asarray(blind[k], float)[pos]
+    return out
+
+
+def auc(x, y):
+    """P(x > y) + 0.5 P(x == y) over all pairs."""
+    diff = x[:, None] - y[None, :]
+    return float(((diff > 0).sum() + 0.5 * (diff == 0).sum()) / diff.size)
+
+
+def spearman(x, y):
+    if len(x) < 3 or np.ptp(x) == 0 or np.ptp(y) == 0:
+        return np.nan
+    return float(np.corrcoef(_avg_rank(x), _avg_rank(y))[0, 1])
+
+
+def _avg_rank(v):
+    v = np.asarray(v, float); order = np.argsort(v, kind="stable"); r = np.empty(len(v)); r[order] = np.arange(len(v))
+    for u in np.unique(v):
+        m = v == u; r[m] = r[m].mean()
+    return r
+
+
+def build_windows(items, recs, blind):
+    """One row per (ChaosFlesh video, window). Per-key scalars are stored in arrays of shape [windows, keys]."""
+    valid = {it["pair_id"]: it for it in items if it["role"] == "valid"}
+    rows, keys = [], None
+    for it in items:
+        if it["role"] != "violating" or not it.get("frame_labels"):
+            continue
+        a_item = valid[it["pair_id"]]; ra, rb = recs[a_item["video_id"]], recs[it["video_id"]]
+        assert len(ra["clips"]) == len(rb["clips"]), f"{it['video_id']}: window count differs from the IPC video"
+        labels, visible = it["frame_labels"], it.get("frame_violation_visible", it["frame_labels"])
+        pixels = it.get("frame_visible_violation_pixels")
+        for ca, cb in zip(ra["clips"], rb["clips"]):
+            pos = cb["frame_positions"]
+            assert ca["clip"] == cb["clip"] and ca["frame_positions"] == pos, f"{it['video_id']} window {cb['clip']}: frame positions differ from the IPC video"
+            assert ca["noise_sha256"] == cb["noise_sha256"], f"{it['video_id']} window {cb['clip']}: noise differs from the IPC video"
+            fa = frame_scores(ca, blind.get(a_item["video_id"]) if blind else None, pos, False)
+            fb = frame_scores(cb, blind.get(it["video_id"]) if blind else None, pos, True)
+            if keys is None:
+                keys = sorted(fa)
+            assert sorted(fa) == keys and sorted(fb) == keys
+            viol = np.array([bool(visible[i]) for i in pos]); clean = np.array([not labels[i] for i in pos])
+            row = {"scene": it["pair_id"], "kind": it["kind"], "pos": cb["clip"], "n_viol": int(viol.sum()), "n_clean": int(clean.sum()),
+                   "pixels": float(sum(pixels[i] for i in pos)) if pixels else np.nan,
+                   "cls": {t: dframes_window_class(labels, visible, pos, t) for t in THRESHOLDS},
+                   "hit": [], "rel_gap": [], "abs_gap": [], "c_auc": [], "c_rel": []}
+            both = row["n_viol"] >= MIN_FRAMES_PER_SIDE and row["n_clean"] >= MIN_FRAMES_PER_SIDE
+            order = np.arange(len(pos))
+            row["time_group"] = None if not both else "all_later" if order[viol].min() > order[clean].max() else "all_earlier" if order[viol].max() < order[clean].min() else "interleaved"
+            for k in keys:
+                d = fb[k] - fa[k]; base = float(np.mean(fa[k])); m = float(np.mean(d))
+                row["hit"].append(1.0 if m > 0 else 0.5 if m == 0 else 0.0); row["rel_gap"].append(m / base if base else np.nan); row["abs_gap"].append(abs(m))
+                row["c_auc"].append(auc(d[viol], d[clean]) if both else np.nan)
+                row["c_rel"].append((float(d[viol].mean() - d[clean].mean()) / base if base else np.nan) if both else np.nan)
+            rows.append(row)
+    return rows, keys
+
+
+def stats(rows, keys):
+    """All statistics for one set of windows: {name: array over keys}. Used for the point estimate and inside the bootstrap."""
+    out = {}
+    if not rows:
+        return out
+    A = lambda f: np.array([r[f] for r in rows], float)       # noqa: E731
+    hit, rel, c_auc, c_rel = A("hit"), A("rel_gap"), A("c_auc"), A("c_rel")
+    pos = np.array([r["pos"] for r in rows]); nv = np.array([r["n_viol"] for r in rows], float); px = np.array([r["pixels"] for r in rows], float)
+    nan = np.full(len(keys), np.nan)
+    with np.errstate(invalid="ignore"):
+        ok = ~np.isnan(c_auc[:, 0])
+        out["frame_contrast_auc"] = c_auc[ok].mean(0) if ok.any() else nan
+        out["frame_contrast_rel"] = np.nanmean(c_rel[ok], 0) if ok.any() else nan
+        tg = np.array([r["time_group"] or "" for r in rows])
+        for g in TIME_GROUPS:
+            out[f"frame_contrast_auc/{g}"] = c_auc[tg == g].mean(0) if (tg == g).any() else nan
+        for t in THRESHOLDS:
+            cls = np.array([r["cls"][t] for r in rows])
+            for c in (("never", "clean_before", "clean_after", "mixed", "violating") if t == PRIMARY_THRESHOLD else ("violating",)):
+                m = cls == c; name = f"acc/{c}" + ("" if t == PRIMARY_THRESHOLD else f"@threshold{t}")
+                out[name] = hit[m].mean(0) if m.any() else nan
+                if t == PRIMARY_THRESHOLD:
+                    out[f"rel_gap/{c}"] = np.nanmean(rel[m], 0) if m.any() else nan
+        cls = np.array([r["cls"][PRIMARY_THRESHOLD] for r in rows]); num = np.zeros(len(keys)); den = 0
+        for p in np.unique(pos):
+            v, c = (pos == p) & (cls == "violating"), (pos == p) & (cls == "clean_before")
+            if v.any() and c.any():
+                w = min(v.sum(), c.sum()); num += w * (hit[v].mean(0) - hit[c].mean(0)); den += w
+        out["d_pos"] = num / den if den else nan
+        for name, x in (("dose_frames", nv), ("dose_pixels", px)):
+            num = np.zeros(len(keys)); den = np.zeros(len(keys))
+            for p in np.unique(pos):
+                m = (pos == p) & (cls != "never") & ~np.isnan(x)
+                for j in range(len(keys)):
+                    rho = spearman(x[m], rel[m, j]) if m.sum() >= 3 else np.nan
+                    if not np.isnan(rho):
+                        num[j] += m.sum() * rho; den[j] += m.sum()
+            out[name] = np.where(den > 0, num / np.maximum(den, 1), np.nan)
+    return out
+
+
+def floor_of(name, values, blind_idx):
+    """Direction-free floor over the blind scores for one statistic (values: array over keys)."""
+    b = values[blind_idx]
+    if np.all(np.isnan(b)):
+        return np.nan
+    centre = 0.5 if (name.startswith("acc/") or name.startswith("frame_contrast_auc")) else 0.0
+    return centre + np.nanmax(np.abs(b - centre))
+
+
+def analyse(rows, keys, rng, n_boot):
+    scenes = sorted({r["scene"] for r in rows}); by = {s: [r for r in rows if r["scene"] == s] for s in scenes}
+    point = stats(rows, keys)
+    blind_idx = [j for j, k in enumerate(keys) if "/" not in k]; model_idx = [j for j, k in enumerate(keys) if "/" in k]
+    boots = {n: [] for n in point}; fboots = {n: [] for n in point}
+    for _ in range(n_boot):
+        s = stats([r for j in rng.integers(0, len(scenes), len(scenes)) for r in by[scenes[j]]], keys)
+        for n in point:
+            v = s.get(n, np.full(len(keys), np.nan)); boots[n].append(v); fboots[n].append(v - floor_of(n, v, blind_idx))
+    cls = [r["cls"][PRIMARY_THRESHOLD] for r in rows]; both = [r for r in rows if not np.isnan(r["c_auc"][0])]
+    res = {"n_windows": len(rows), "n_scenes": len(scenes), "windows_by_class": {c: cls.count(c) for c in ("never", "clean_before", "clean_after", "mixed", "violating")},
+           "scenes_by_class": {c: len({r["scene"] for r, k in zip(rows, cls) if k == c}) for c in ("never", "clean_before", "clean_after", "mixed", "violating")},
+           "violating_windows_by_threshold": {t: sum(r["cls"][t] == "violating" for r in rows) for t in THRESHOLDS},
+           "frame_contrast_windows": len(both), "frame_contrast_scenes": len({r["scene"] for r in both}),
+           "frame_contrast_windows_by_time_group": {g: sum(r["time_group"] == g for r in both) for g in TIME_GROUPS},
+           "median_abs_gap_violating_windows": {k: float(np.median([r["abs_gap"][j] for r, c in zip(rows, cls) if c == "violating"])) if "violating" in cls else None for j, k in enumerate(keys)},
+           "acc_violating_by_position": {}, "stats": {}}
+    for p in sorted({r["pos"] for r in rows}):
+        sub = [r for r, c in zip(rows, cls) if r["pos"] == p and c == "violating"]
+        res["acc_violating_by_position"][int(p)] = {"n": len(sub), **({k: float(np.mean([r["hit"][j] for r in sub])) for j, k in enumerate(keys)} if sub else {})}
+    ci = lambda arr, j: [None, None] if not arr or np.all(np.isnan(np.array(arr)[:, j])) else [float(x) for x in np.nanpercentile(np.array(arr)[:, j], [2.5, 97.5])]  # noqa: E731
+    val = lambda x: None if np.isnan(x) else float(x)         # noqa: E731
+    for n, v in point.items():
+        fl = floor_of(n, v, blind_idx)
+        res["stats"][n] = {"blind_floor": val(fl), "scores": {k: {"value": val(v[j]), "ci": ci(boots[n], j)} for j, k in enumerate(keys)}}
+        for j in model_idx:
+            res["stats"][n]["scores"][keys[j]]["minus_floor"] = {"value": val(v[j] - fl), "ci": ci(fboots[n], j)}
+    return res
+
+
+def fmt(s, key, minus=False):
+    e = s["scores"][key]["minus_floor"] if minus else s["scores"][key]
+    if e["value"] is None:
+        return "n/a"
+    c = e["ci"]; return f"{e['value']:+.3f}" + (f" [{c[0]:+.3f}, {c[1]:+.3f}]" if c[0] is not None else "")
+
+
+def dframes_main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", required=True); ap.add_argument("--losses", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--frames-root", help="local folder holding the video folders named in the manifest; default: the manifest paths as they are")
+    ap.add_argument("--blind-cache", help="JSON file for the per-frame blind scores (computed once from the PNG frames)")
+    ap.add_argument("--no-frame-blind", action="store_true", help="skip the scores that need the PNG frames")
+    ap.add_argument("--n-boot", type=int, default=2000)
+    a = ap.parse_args()
+    items = [it for it in json.load(open(a.manifest)) if it.get("frame_labels") is not None or it["role"] == "valid"]
+    recs = {it["video_id"]: json.load(open(os.path.join(a.losses, it["video_id"] + ".json"))) for it in items}   # a missing video is an error
+    blind = None
+    if not a.no_frame_blind:
+        blind = json.load(open(a.blind_cache)) if a.blind_cache and os.path.exists(a.blind_cache) else {}
+        for it in items:
+            if it["video_id"] not in blind:
+                paths = it["frames"]
+                if a.frames_root:                             # .../<video folder>/render_config/frames/<file>
+                    paths = [os.path.join(a.frames_root, *p.split(os.sep)[-4:]) for p in paths]
+                blind[it["video_id"]] = blind_frame_scores(paths)
+        if a.blind_cache:
+            json.dump(blind, open(a.blind_cache, "w"))
+    rows, keys = build_windows(items, recs, blind)
+    rng = np.random.default_rng(0)
+    summary = {"keys": keys, "blind_keys": [k for k in keys if "/" not in k], "thresholds": list(THRESHOLDS), "primary_threshold": PRIMARY_THRESHOLD,
+               "min_frames_per_side": MIN_FRAMES_PER_SIDE, "config": sorted({json.dumps(r["config"], sort_keys=True) for r in recs.values()}), "conditions": {}}
+    kinds = sorted({r["kind"] for r in rows})
+    conditions = {k: [r for r in rows if r["kind"] == k] for k in kinds}
+    show = [k for k in ("official/guided", "rescaled/prompt", "corrected/prompt", "corrected/prompt@low_noise", "corrected/prompt@high_noise", "corrected/guided") if k in keys]
+    for condition, rs in conditions.items():
+        res = analyse(rs, keys, rng, a.n_boot); summary["conditions"][condition] = res
+        print(f"\n== {condition}: {res['n_windows']} windows, {res['n_scenes']} scenes; by class {res['windows_by_class']}; violating by threshold {res['violating_windows_by_threshold']}")
+        print(f"   per-frame contrast uses {res['frame_contrast_windows']} windows in {res['frame_contrast_scenes']} scenes; by time group {res['frame_contrast_windows_by_time_group']}")
+        for n in ("frame_contrast_auc", "frame_contrast_auc/all_later", "frame_contrast_auc/all_earlier", "frame_contrast_auc/interleaved", "frame_contrast_rel", "acc/violating", "acc/violating@threshold1", "acc/violating@threshold8", "acc/clean_before", "acc/clean_after",
+                  "acc/mixed", "acc/never", "d_pos", "dose_frames", "dose_pixels"):
+            s = res["stats"].get(n)
+            if s is None or all(e["value"] is None for e in s["scores"].values()):
+                print(f"   {n:26s} no windows"); continue
+            fl = "n/a" if s["blind_floor"] is None else f"{s['blind_floor']:.3f}"
+            print(f"   {n:26s} blind floor {fl} (" + ", ".join(f"{k} {fmt(s, k).split(' ')[0]}" for k in summary["blind_keys"]) + ")")
+            for k in show:
+                print(f"   {'':26s} {k:18s} {fmt(s, k)}" + ("" if n in ("frame_contrast_rel", "dose_frames", "dose_pixels") else f"   minus floor {fmt(s, k, True)}"))
+    json.dump(summary, open(a.out, "w"), indent=1)
+    print(json.dumps({"out": a.out, "windows": len(rows), "conditions": {k: len(v) for k, v in conditions.items()}}))
+
+
+COMMANDS = {"surprise": surprise_main, "mllm": mllm_main, "subset-predictions": subset_main, "diffusion-manifest": dmanifest_main, "diffusion-loss": dloss_main, "diffusion-pairs": dpairs_main, "diffusion-frames": dframes_main}
 
 
 if __name__ == "__main__":
