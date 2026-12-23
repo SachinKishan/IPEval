@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulation Editor</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --line: #e1e4e8; --text: #1d2228; --muted: #69727d;
+  --accent: #2f6fd6; --accent-text: #ffffff; --ok: #1f8a4c; --bad: #c2362f; --warn: #b26b00; --code: #f1f3f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #15181c; --panel: #1d2126; --line: #2e343b; --text: #e6e9ec; --muted: #9aa3ad;
+          --accent: #5b93ec; --accent-text: #0d1117; --ok: #4cc27d; --bad: #f0766f; --warn: #e2a33c; --code: #23282e; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, system-ui, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+.env { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; }
+.chip { font-size: 12px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+.chip.ok::before { content: "● "; color: var(--ok); }
+.chip.bad::before { content: "● "; color: var(--bad); }
+.layout { display: grid; grid-template-columns: 290px minmax(0, 1fr) 380px; min-height: calc(100vh - 49px); }
+aside, .run { background: var(--panel); border-right: 1px solid var(--line); padding: 12px; overflow: auto; max-height: calc(100vh - 49px); position: sticky; top: 49px; }
+.run { border-right: 0; border-left: 1px solid var(--line); }
+main { padding: 16px; overflow: auto; }
+input, select, textarea, button { font: inherit; color: inherit; }
+input[type=text], input[type=number], textarea, select { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.list { margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+.item { text-align: left; border: 0; background: none; padding: 6px 8px; border-radius: 6px; cursor: pointer; display: flex; flex-direction: column; }
+.item:hover { background: var(--bg); }
+.item.active { background: var(--accent); color: var(--accent-text); }
+.item small { opacity: .75; font-size: 11px; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px 12px; }
+label.field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+.title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.title h3 { margin: 0; font-size: 18px; }
+.badge { font-size: 12px; padding: 1px 8px; border-radius: 6px; background: var(--code); color: var(--muted); }
+textarea.raw { min-height: 340px; font: 12px/1.4 ui-monospace, Menlo, monospace; }
+.raw-error { color: var(--bad); font-size: 12px; margin-top: 4px; min-height: 16px; }
+button.primary { background: var(--accent); color: var(--accent-text); border: 0; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+button.secondary { background: none; border: 1px solid var(--line); padding: 7px 12px; border-radius: 6px; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.check { display: flex; gap: 6px; align-items: center; font-size: 13px; margin: 10px 0; }
+pre.log { background: var(--code); border-radius: 6px; padding: 8px; font-size: 11px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 8px 0 0; }
+.out { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+.out video { width: 100%; border-radius: 6px; background: #fff; margin-top: 6px; }
+.state { font-weight: 600; }
+.state.running { color: var(--warn); } .state.finished { color: var(--ok); } .state.failed, .state.stopped { color: var(--bad); }
+.empty { color: var(--muted); padding: 40px 0; text-align: center; }
+table.objects { border-collapse: collapse; font-size: 12px; }
+table.objects th { color: var(--muted); font-weight: 500; text-align: left; padding: 2px 4px; white-space: nowrap; }
+table.objects td { padding: 2px 4px; }
+table.objects input[type=number] { width: 78px; padding: 4px 6px; }
+.mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
+@media (max-width: 1100px) { .layout { grid-template-columns: 1fr; } aside, .run { position: static; max-height: none; border: 0; border-bottom: 1px solid var(--line); } aside .list { max-height: 260px; overflow: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Simulation Editor</h1>
+  <div class="env" id="env"></div>
+</header>
+<div class="layout">
+  <aside>
+    <h2>Data points</h2>
+    <input type="text" id="filter" placeholder="Filter, e.g. small or t0047">
+    <div class="list" id="list"></div>
+  </aside>
+
+  <main id="main"><div class="empty">Pick a data point on the left to edit it.</div></main>
+
+  <section class="run">
+    <h2>Run</h2>
+    <label class="field">Run name<input type="text" id="runName" placeholder="defaults to a timestamp"></label>
+    <label class="check"><input type="checkbox" id="wholeTriplet" checked> Apply scene edits to the whole triplet</label>
+    <div class="hint" id="tripletHint"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="primary" id="runBtn" disabled>Run</button>
+      <button class="secondary" id="stopBtn" disabled>Stop</button>
+    </div>
+    <div id="status" class="hint"></div>
+    <div id="outputs"></div>
+    <pre class="log" id="log" hidden></pre>
+  </section>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let points = [], current = null, scene = null, renderConfig = null, original = null;
+
+// Form fields: [path into the JSON, label, step]. Paths use dots; numbers index arrays.
+const SECTIONS = [
+  ["Cloth", [["cloth.size_m.0", "Width along x (m)", 0.01], ["cloth.size_m.1", "Depth along y (m)", 0.01],
+             ["cloth.thickness_m", "Thickness (m)", 0.001], ["cloth.cells.0", "Cells along x", 1], ["cloth.cells.1", "Cells along y", 1]]],
+  ["Material", [["material.E", "Young's modulus E (Pa)", 1000], ["material.nu", "Poisson's ratio", 0.01], ["material.rho", "Density (kg/m³)", 10]]],
+  ["Twist", [["twist.omega_rad_s.x_max", "Clamp at +x (rad/s)", 0.01], ["twist.omega_rad_s.x_min", "Clamp at −x (rad/s)", 0.01]]],
+  ["Time", [["max_time", "Clip length (s)", 0.1], ["timestep", "Frame spacing (s)", 0.01]]],
+];
+const DRAPE_SECTIONS = [
+  ["Cloth", [["cloth.size_m.0", "Width along x (m)", 0.01], ["cloth.size_m.1", "Depth along y (m)", 0.01],
+             ["cloth.thickness_m", "Thickness (m)", 0.001], ["cloth.cells.0", "Cells along x", 1], ["cloth.cells.1", "Cells along y", 1],
+             ["cloth.drop_height_m", "Drop height (m)", 0.01]]],
+  ["Tile", [["tile.size_m", "Tile size (m)", 0.01]]],
+  ["Material", [["material.E", "Young's modulus E (Pa)", 1000], ["material.nu", "Poisson's ratio", 0.01], ["material.rho", "Density (kg/m³)", 10]]],
+  ["Contact", [["friction", "Friction coefficient", 0.01], ["solver_settings.contact.dhat", "Contact distance dhat (m)", 0.0001]]],
+  ["Gravity", [["gravity.0", "x (m/s²)", 0.1], ["gravity.1", "y (m/s²)", 0.1], ["gravity.2", "z (m/s²)", 0.1]]],
+  ["Time", [["max_time", "Clip length (s)", 0.1], ["timestep", "Frame spacing (s)", 0.01]]],
+];
+const IPC_FIELDS = [["solver_settings.contact.dhat", "Contact distance dhat (m)", 0.0001],
+                    ["solver_settings.contact.friction_coefficient", "Friction coefficient", 0.01]];
+const CAMERA_FIELDS = [["camera.elevation_deg", "Elevation (°)", 1], ["camera.azimuth_deg", "Azimuth start (°)", 1],
+                       ["camera.azimuth_end_deg", "Azimuth end (°)", 1], ["camera.distance_m", "Distance (m)", 0.01],
+                       ["camera.focal_px", "Focal length (px)", 1]];
+
+const get = (obj, path) => path.split(".").reduce((o, k) => o == null ? undefined : o[k], obj);
+function set(obj, path, value) {
+  const keys = path.split("."); let o = obj;
+  keys.slice(0, -1).forEach((k, i) => { if (o[k] == null) o[k] = /^\d+$/.test(keys[i + 1]) ? [] : {}; o = o[k]; });
+  o[keys.at(-1)] = value;
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+async function api(url, body) {
+  const r = await fetch(url, body ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)} : {});
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+async function loadPoints() {
+  const data = await api("/api/points");
+  points = data.points;
+  $("env").innerHTML = Object.entries({polyfem: "PolyFEM", unreal: "Unreal editor", project_built: "Unreal project built", ffmpeg: "ffmpeg"})
+    .map(([k, label]) => `<span class="chip ${data.env[k].ok ? "ok" : "bad"}" title="${esc(data.env[k].path)}">${label}</span>`).join("");
+  renderList();
+}
+
+function renderList() {
+  const q = $("filter").value.toLowerCase();
+  $("list").innerHTML = points.filter(p => p.name.toLowerCase().includes(q)).slice(0, 400).map(p =>
+    `<button class="item ${current === p.path ? "active" : ""}" data-path="${esc(p.path)}">${esc(p.name)}<small>${esc(p.kind === "cloth_drape" ? "drape" : "twist")} · ${esc(p.solver)} · ${esc(p.root)}</small></button>`).join("")
+    || `<div class="hint">No data points match.</div>`;
+  document.querySelectorAll(".item").forEach(b => b.onclick = () => openPoint(b.dataset.path));
+}
+
+async function openPoint(path) {
+  const data = await api("/api/point?path=" + encodeURIComponent(path));
+  current = path; scene = data.scene; renderConfig = data.render_config;
+  original = JSON.stringify({scene, renderConfig});
+  renderList(); renderForm();
+  $("runBtn").disabled = false;
+  const members = scene.triplet ? scene.triplet.members.length : 0;
+  $("wholeTriplet").disabled = !members;
+  $("tripletHint").textContent = members ? `Runs all ${members} members. Each keeps its own solver settings.` : "This data point is not part of a triplet.";
+}
+
+function numberField([path, label, step], source, group) {
+  const v = get(source, path);
+  if (v === undefined) return "";
+  return `<label class="field">${label}<input type="number" step="${step}" value="${v}" data-path="${path}" data-group="${group}"></label>`;
+}
+
+function renderForm() {
+  const isIpc = scene.solver === "ipc";
+  const isDrape = scene.scene_type === "cloth_drape";
+  let html = `<div class="title"><h3>${esc(current.split("/").at(-2))}</h3><span class="badge">${esc(scene.solver)}</span>
+    ${scene.triplet ? `<span class="badge">triplet ${scene.triplet.id}</span>` : ""}
+    <button class="secondary" id="resetBtn">Reset</button></div>`;
+  for (const [title, fields] of (isDrape ? DRAPE_SECTIONS : SECTIONS)) {
+    html += `<div class="card"><h2>${title}</h2><div class="grid">${fields.map(f => numberField(f, scene, "scene")).join("")}</div>`;
+    if (title === "Twist") html += `<div class="hint" id="twistHint"></div>`;
+    if (title === "Time") html += `<div class="hint" id="timeHint"></div>`;
+    html += `</div>`;
+  }
+  if (isDrape) {
+    html += `<div class="card"><h2>Objects</h2><div id="objectsHint" class="hint" style="margin:0 0 8px"></div><div style="overflow:auto"><table class="objects">
+      <tr><th>id</th><th>type</th><th>collide</th><th>center x</th><th>center y</th><th>center z</th><th>radius / half x</th><th>half y</th><th>half z</th><th>yaw °</th></tr>
+      ${scene.objects.map((o, i) => {
+        const n = (path, step) => `<input type="number" step="${step}" value="${get(scene, path)}" data-path="${path}" data-group="scene">`;
+        const size = o.type === "sphere" ? `<td>${n(`objects.${i}.radius`, 0.005)}</td><td></td><td></td><td></td>`
+          : `<td>${n(`objects.${i}.half_extents.0`, 0.005)}</td><td>${n(`objects.${i}.half_extents.1`, 0.005)}</td><td>${n(`objects.${i}.half_extents.2`, 0.005)}</td><td>${n(`objects.${i}.yaw_deg`, 1)}</td>`;
+        return `<tr><td>${o.id}</td><td>${o.type}</td><td><input type="checkbox" data-bool="objects.${i}.collide" ${o.collide ? "checked" : ""}></td>
+          <td>${n(`objects.${i}.center.0`, 0.01)}</td><td>${n(`objects.${i}.center.1`, 0.01)}</td><td>${n(`objects.${i}.center.2`, 0.005)}</td>${size}</tr>`;
+      }).join("")}</table></div>
+      <div class="hint">Unticked objects let the cloth pass through. Objects rest on the tile when center z equals the radius (sphere) or half z (box). Add or remove objects in the raw JSON.</div></div>`;
+  } else if (isIpc) {
+    html += `<div class="card"><h2>IPC solver</h2><div class="grid">${IPC_FIELDS.map(f => numberField(f, scene, "scene")).join("")}</div></div>`;
+  } else {
+    html += `<div class="card"><h2>Unreal solver</h2><label class="field">Commandlet arguments, one per line
+      <textarea id="ueArgs" rows="6">${esc(scene.solver_settings.commandlet_args.join("\n"))}</textarea></label>
+      <div class="hint">For example -Substeps=16, -Iterations=10, -CollisionRadius=0.006 (meters), -CollisionStiffness=50000.</div></div>`;
+  }
+  if (renderConfig && renderConfig.camera && renderConfig.camera.focal_px !== undefined) {
+    html += `<div class="card"><h2>Camera</h2><div class="grid">${CAMERA_FIELDS.map(f => numberField(f, renderConfig, "camera")).join("")}</div>
+      <div class="hint">Make the cloth bigger? Raise the distance or lower the focal length to keep it in frame.</div></div>`;
+  }
+  html += `<div class="card"><h2>Raw JSON</h2><textarea class="raw" id="raw" spellcheck="false"></textarea><div class="raw-error" id="rawError"></div>
+    <div class="hint">Any field can be edited here. The form updates when the JSON is valid.</div></div>`;
+  $("main").innerHTML = html;
+
+  document.querySelectorAll("input[data-path]").forEach(input => input.oninput = () => {
+    const value = input.value === "" ? 0 : Number(input.value);
+    set(input.dataset.group === "camera" ? renderConfig : scene, input.dataset.path, value);
+    syncRaw(); hints();
+  });
+  document.querySelectorAll("input[data-bool]").forEach(box => box.onchange = () => { set(scene, box.dataset.bool, box.checked); syncRaw(); hints(); });
+  if ($("ueArgs")) $("ueArgs").oninput = () => {
+    scene.solver_settings.commandlet_args = $("ueArgs").value.split("\n").map(s => s.trim()).filter(Boolean);
+    syncRaw();
+  };
+  $("raw").oninput = () => {
+    try {
+      const parsed = JSON.parse($("raw").value);
+      if (!parsed.solver || !parsed.cloth) throw new Error("missing solver or cloth");
+      scene = parsed; $("rawError").textContent = "";
+      if (scene.scene_type === "cloth_drape" && document.querySelectorAll("input[data-bool]").length !== scene.objects.length) { renderForm(); return; }
+      document.querySelectorAll('input[data-group="scene"]').forEach(i => { const v = get(scene, i.dataset.path); if (v !== undefined) i.value = v; });
+      document.querySelectorAll("input[data-bool]").forEach(b => { b.checked = !!get(scene, b.dataset.bool); });
+      if ($("ueArgs")) $("ueArgs").value = scene.solver_settings.commandlet_args.join("\n");
+      hints();
+    } catch (e) { $("rawError").textContent = "Not applied: " + e.message; }
+  };
+  $("resetBtn").onclick = () => { const o = JSON.parse(original); scene = o.scene; renderConfig = o.renderConfig; renderForm(); };
+  syncRaw(); hints();
+}
+
+function syncRaw() { if (document.activeElement !== $("raw")) $("raw").value = JSON.stringify(scene, null, 4); }
+
+function hints() {
+  $("timeHint").textContent = `${Math.round(scene.max_time / scene.timestep) + 1} frames.`;
+  if (scene.scene_type === "cloth_drape") {
+    const pass = scene.objects.filter(o => !o.collide).length;
+    $("objectsHint").textContent = `${scene.objects.length} objects: ${scene.objects.length - pass} collide, ${pass} pass through.`;
+    return;
+  }
+  const w = scene.twist.omega_rad_s, t = scene.max_time;
+  const fmt = v => `${(v / Math.PI).toFixed(2)}π`;
+  const turns = Math.abs(w.x_max - w.x_min) * t / (2 * Math.PI);
+  $("twistHint").textContent = `+x end ${fmt(w.x_max)} rad/s, −x end ${fmt(w.x_min)} rad/s → ${turns.toFixed(2)} relative turns over the clip.`;
+  $("timeHint").textContent = `${Math.round(t / scene.timestep) + 1} frames.`;
+}
+
+$("filter").oninput = renderList;
+$("runBtn").onclick = async () => {
+  try {
+    $("runBtn").disabled = true;
+    await api("/api/run", {source: current, scene, render_config: renderConfig, run_name: $("runName").value,
+                           whole_triplet: $("wholeTriplet").checked && !$("wholeTriplet").disabled});
+    poll();
+  } catch (e) { $("status").textContent = e.message; $("runBtn").disabled = false; }
+};
+$("stopBtn").onclick = () => api("/api/stop", {});
+
+let timer = null;
+async function poll() {
+  clearTimeout(timer);
+  const s = await api("/api/status");
+  if (s.state === "idle") return;
+  const running = s.state === "running";
+  $("stopBtn").disabled = !running; $("runBtn").disabled = running || !current;
+  $("status").innerHTML = `<span class="state ${s.state}">${s.state}</span> · ${esc(s.run)} · ${s.elapsed}s<div class="mono">${esc(s.folder)}</div>`;
+  $("outputs").innerHTML = s.outputs.map(o => `<div class="out"><b>${esc(o.name)}</b><br>` + (o.done
+    ? `${o.violating} of ${o.frames} frames with violations, ${o.visible} visible<video src="/file?path=${encodeURIComponent(o.video)}" controls loop muted autoplay playsinline></video>`
+    : `<span class="hint">${o.frames_rendered ? `rendering, ${o.frames_rendered} frames so far` : (running ? "simulating" : "not finished")}${o.sim_log ? `<br><span class="mono">${esc(o.sim_log)}</span>` : ""}</span>`) + `</div>`).join("");
+  $("log").hidden = !s.log; $("log").textContent = s.log;
+  if (running) timer = setTimeout(poll, 2000);
+}
+
+loadPoints().then(poll);
+</script>
+</body>
+</html>
