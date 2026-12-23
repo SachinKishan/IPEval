@@ -2,7 +2,8 @@
 
 usage: python reproduce.py <data_point>/<name>.json [more.json ...] [--out reproduced] [--threads 8]
 
-The solver named in the JSON decides what runs: "ipc" uses PolyFEM, "chaos_flesh_*" uses the Unreal TetTwistSim commandlet.
+Handles cloth twist data points (solver "ipc" uses PolyFEM, "chaos_flesh_*" uses the Unreal TetTwistSim commandlet) and cloth
+drape data points (scene_type "cloth_drape", PolyFEM; see drape.py).
 The camera comes from render_config.json next to the JSON when present, otherwise a default view is used. Output goes to
 <out>/<name>/ in the dataset layout: <name>.json, render_config.json, render_config/{frames,masks,labels.csv,video.mp4},
 sim/sim.json, logs/. See simulation_tools/README.md.
@@ -62,8 +63,9 @@ def build_mesh(scene: dict, d: Path) -> TetMesh:
 
 
 def polyfem_config(scene: dict) -> dict:
-    """PolyFEM input built from the JSON's top-level fields, so editing cloth, material, twist, gravity or timing changes
-    IPC the same way it changes Unreal. Contact, solver and output options come from solver_settings."""
+    """PolyFEM input built from the JSON's top-level fields, so editing cloth, material, twist or timing changes IPC the
+    same way it changes Unreal. Contact, solver and output options come from solver_settings. No gravity: the cloth
+    scenes don't use it, and the Unreal commandlet has none."""
     lx = scene["cloth"]["size_m"][0]
     omega, material = scene["twist"]["omega_rad_s"], scene["material"]
 
@@ -78,25 +80,25 @@ def polyfem_config(scene: dict) -> dict:
                            "surface_selection": [{"id": 1, "axis": 1, "position": lx / 2 - 1e-6},
                                                  {"id": 3, "axis": -1, "position": -lx / 2 + 1e-6}]}]
     config["time"] = {"tend": scene["max_time"], "dt": scene["timestep"]}
-    config["boundary_conditions"] = {"rhs": [-g if g else 0 for g in scene["gravity"]],
+    config["boundary_conditions"] = {"rhs": [0, 0, 0],
                                      "dirichlet_boundary": [{"id": 1, "value": rotation(omega["x_max"])},
                                                             {"id": 3, "value": rotation(omega["x_min"])}]}
     config["materials"] = [{"id": 1, "type": material["model"], "E": material["E"], "nu": material["nu"], "rho": material["rho"]}]
     return config
 
 
-def run_ipc(scene: dict, mesh: TetMesh, d: Path, threads: int) -> tuple[np.ndarray, np.ndarray]:
-    """Run PolyFEM, converting and deleting each raw step file as it appears (raw output is about 1 GB per scene)."""
-    work = d / "sim/polyfem"
-    frame_dt = scene["timestep"]
+def run_polyfem(config: dict, work: Path, rest: np.ndarray, d: Path, threads: int) -> tuple[np.ndarray, np.ndarray]:
+    """Run PolyFEM on config inside work (inputs already there), converting and deleting each raw step file as it appears
+    (raw output is about 1 GB per scene). Retries with smaller timesteps if Newton fails; frames stay at config's dt."""
+    frame_dt = config["time"]["dt"]
     for attempt, (divisor, newton) in enumerate(IPC_ATTEMPTS):
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir()
-        config = polyfem_config(scene)
-        config["time"]["dt"] = frame_dt / divisor
+        attempt_config = json.loads(json.dumps(config))
+        attempt_config["time"]["dt"] = frame_dt / divisor
         if newton:
-            config["solver"]["nonlinear"]["max_iterations"] = newton
-        (work / "polyfem.json").write_text(json.dumps(config, indent=2))
+            attempt_config["solver"]["nonlinear"]["max_iterations"] = newton
+        (work / "polyfem.json").write_text(json.dumps(attempt_config, indent=2))
+        shutil.rmtree(work / "out", ignore_errors=True)
+        (work / "out").mkdir()
         frames, order = {}, None
 
         def drain(final: bool) -> None:
@@ -106,8 +108,9 @@ def run_ipc(scene: dict, mesh: TetMesh, d: Path, threads: int) -> tuple[np.ndarr
                 path = work / f"out/step_{step}.vtu"
                 m = meshio.read(path)
                 if order is None:
-                    order = weld(m.points)[0]
-                    assert np.allclose(m.points[order], mesh.vertices, atol=1e-6), "IPC vertex order does not match the mesh"
+                    cloth = np.unique(m.cells_dict["tetra"])  # obstacles, if written to the same file, have no tets
+                    order = cloth[weld(m.points[cloth])[0]]
+                    assert np.allclose(m.points[order], rest, atol=1e-6), "IPC vertex order does not match the mesh"
                 frames[step] = (m.points + m.point_data["displacement"])[order]
                 path.unlink()
                 path.with_suffix(".vtm").unlink(missing_ok=True)
@@ -122,8 +125,14 @@ def run_ipc(scene: dict, mesh: TetMesh, d: Path, threads: int) -> tuple[np.ndarr
             drain(final=True)
             shutil.rmtree(work)
             keep = [s for s in sorted(frames) if s % divisor == 0]
-            return np.array([s * config["time"]["dt"] for s in keep]), np.stack([frames[s] for s in keep])
+            return np.array([s * attempt_config["time"]["dt"] for s in keep]), np.stack([frames[s] for s in keep])
     raise RuntimeError(f"PolyFEM failed after {len(IPC_ATTEMPTS)} attempts")
+
+
+def run_ipc(scene: dict, mesh: TetMesh, d: Path, threads: int) -> tuple[np.ndarray, np.ndarray]:
+    work = d / "sim/polyfem"
+    work.mkdir()
+    return run_polyfem(polyfem_config(scene), work, mesh.vertices, d, threads)
 
 
 def run_unreal(scene: dict, d: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -212,6 +221,13 @@ def reproduce(path: Path, out_root: Path, threads: int) -> None:
         config = default_config(scene)
     (d / "render_config.json").write_text(json.dumps(config, indent=4))
 
+    if scene.get("scene_type") == "cloth_drape":
+        import drape
+        start = time.time()
+        rows, wall = drape.reproduce(scene, d, config, threads)
+        print(f"{name}: {len(rows)} frames, {sum(r[1] != 'OK' for r in rows)} with interpenetration, simulation {wall:.0f}s", flush=True)
+        return
+
     start = time.time()
     mesh = build_mesh(scene, d)
     times, frames = run_ipc(scene, mesh, d, threads) if scene["solver"] == "ipc" else run_unreal(scene, d)
@@ -242,7 +258,7 @@ def main():
     args = ap.parse_args()
     for path in args.json:
         scene = json.loads(path.read_text())
-        if not {"solver", "cloth", "twist"} <= scene.keys():  # e.g. render_config.json picked up by a */*.json wildcard
+        if not {"solver", "cloth"} <= scene.keys():  # e.g. render_config.json picked up by a */*.json wildcard
             print(f"skipping {path.name}: not a data point JSON", flush=True)
             continue
         reproduce(path.resolve(), args.out.resolve(), args.threads)

@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 runs/
+editor_runs/
 # Unreal build output
 unreal/TestCV/Binaries/
 unreal/TestCV/Intermediate/
